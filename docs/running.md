@@ -2,10 +2,11 @@
 
 How to configure and run the Shopify ledger's webhook service and workers, including retries, concurrency and claims.
 
-## Running the Shopify commands
+## Configuration
+
 Set `SHOPIFY_LEDGER_CONFIG` to the path of a local JSON configuration. The
 database path is resolved relative to that file. Keep the file outside version
-control and use a different database from the original ledger.
+control and use a different database from the [older sequence ledger](sequence-ledger.md).
 
 ```json
 {
@@ -19,18 +20,59 @@ control and use a different database from the original ledger.
 }
 ```
 
+Everything else is optional:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `worker_concurrency` | 1 | Orders one worker fetches at the same time, up to 64 |
+| `worker_shop_concurrency` | half of that | How many of those one shop can hold |
+| `max_attempts` | 12 | Failed attempts before a delivery is parked |
+| `api_attempts` | 3 | Tries per Shopify request, up to 10 |
+| `api_read_timeout` | 10 s | How long a Shopify request waits for data |
+| `request_timeout` | 5 s | Time a sender has to deliver a whole webhook |
+| `max_body_bytes` | 5 MiB | Largest webhook accepted. Bigger ones get 413, and reconciliation picks the order up |
+| `max_connections` | 100 | Connections served at the same time |
+| `shutdown_timeout` | 10 s | Hard limit for stopping |
+| `databases` | none | [Extra files to route shops to](operations.md#routing-shops-to-databases-and-moving-a-shop) |
+
+## The webhook server
+
 ```sh
 export SHOPIFY_LEDGER_CONFIG=/path/to/shopify-ledger.local.json
 bin/shopify-webhook
 ```
 
 The service listens on IPv4 localhost at port 9292 by default. Set
-`SHOPIFY_LEDGER_PORT` to change it. Register `orders/updated` and
-`refunds/create` on an HTTPS endpoint that routes `POST /webhooks` to the
-service and limits request body size. For order reads, use a configured shop token with `read_orders` and
+`SHOPIFY_LEDGER_PORT` to change it. SIGTERM answers every webhook already
+received, then stops.
+
+It needs an HTTPS proxy in front. The proxy should:
+- forward only `POST /webhooks`. `/healthz` and `/metrics` are for you, not the internet;
+- buffer whole requests before passing them on, so slow senders wait there;
+- keep idle connections to this server for less than `request_timeout`;
+- never log bodies or signatures. Shopify signs only the body, so a captured
+  request could be replayed with another shop's name. That cannot change a total,
+  but it can create work.
+
+### Changing the client secret
+
+Shopify can keep signing with the old secret for a while after you rotate it. List
+the new one first, then the old one, and restart:
+
+```json
+"secret": ["NEW_CLIENT_SECRET", "OLD_CLIENT_SECRET"]
+```
+
+Remove the old one when `shopify_webhook_old_secret_total` in `/metrics` stops rising.
+
+### Connecting Shopify
+
+Register `orders/updated` and `refunds/create` on the HTTPS endpoint. For order reads, use a configured shop token with `read_orders` and
 Shopify's applicable data permissions. Trusted configuration selects the
 destination and token. The HTTP loopback override is used by the synthetic
 fixtures.
+
+## Workers and reports
 
 From another terminal with the same configuration:
 

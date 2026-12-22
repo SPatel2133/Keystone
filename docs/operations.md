@@ -26,6 +26,7 @@ bin/shopify-audit example.myshopify.com --order gid://shopify/Order/101
 - `--prometheus` prints the same counts and ages in Prometheus text format: health, deliveries by state, oldest pending age, checkpoint age, open runs and transactions by source. The exit status is the same as for JSON. Money totals are left out on purpose: metric samples are floats, and totals must stay exact.
 - `bin/reconcile --all` reconciles each configured shop in turn and prints one result per shop. A shop that fails is reported, does not stop the others, and makes the command exit 1. Its run stays resumable.
 - `bin/shopify-backup DEST` copies the live database with SQLite's online backup API while webhooks and workers keep writing. The copy is one committed snapshot, so every processed delivery has its payments. It passes `PRAGMA integrity_check` and the current schema check before it is renamed into place. The command refuses to overwrite an existing file and never leaves a partial copy. It prints the copy's delivery, transaction and per-shop totals so they can be compared with the live database.
+- `bin/shopify-restore BACKUP` puts a backup in the ledger's place. **Stop the webhook server and workers first**; it refuses while anything has the ledger open. It checks the backup, keeps the ledger it replaces beside the new one, and never deletes it. Then run `bin/reconcile --all` to repair anything that happened after the backup. Do not copy a backup into place by hand: SQLite would replay the old write-ahead log over it. If someone does, a running server answers 503 `storage_replaced` instead of carrying on.
 - `bin/shopify-maintain` checks the schema and runs VACUUM in SQLite exclusive locking mode, so no webhook or worker writes between the check and the rebuild. It compares per-shop totals before and after the VACUUM. **Stop the webhook server and workers first.** They keep the file open, so while one is running it exits 1 with "busy". Shopify retries the webhooks it could not deliver.
 - After `max_attempts` failed attempts (1 to 1000, default 12) a delivery is
   **parked**. The worker never selects it again, so a poison order cannot use
@@ -42,6 +43,32 @@ bin/shopify-audit example.myshopify.com --order gid://shopify/Order/101
 - The worker, reconciliation and Admin retries write one JSON object per line
   on stderr, for example `{"event":"delivery_parked","shop":...,"delivery":...,"attempt":12,"error":...}`.
   Logs carry identifiers and outcomes only, never tokens or webhook bodies.
+
+## Health and metrics
+
+`GET /healthz` on the webhook server answers 200 when the ledger can take a
+delivery and 503 when it cannot. `GET /metrics` returns Prometheus text: responses
+by status and reason, acknowledgment times, how many webhooks each commit stored,
+open connections, and requests signed with an old secret. `bin/shopify-status
+--prometheus` covers the ledger itself.
+
+Every response is also one JSON line on stderr, with the status, reason, shop,
+webhook ID and duration. Bodies, signatures and secrets are never logged.
+
+Worth an alert: any rise in 401s, 503s above a few percent, `/healthz` failing,
+parked deliveries, and a reconciliation checkpoint over two hours old.
+
+## When reconciliation cannot read an order
+
+An order whose data cannot be recorded is set aside, and the rest of the shop's
+orders continue. `bin/reconcile` reports `parked_orders`, `bin/shopify-status`
+exits 2, and `bin/shopify-deliveries list SHOP --state parked` shows the order and
+the reason. Once it is fixed, retry it like any parked delivery. An error that
+affects the whole shop, such as a revoked token, still stops the run.
+
+If this machine's clock was ahead during a run, `bin/shopify-status` says the
+checkpoint is in the future. Fix the clock and reconcile: the scan restarts from
+the last window that had really ended.
 
 ## Routing shops to databases and moving a shop
 
