@@ -1,5 +1,6 @@
 require "minitest/autorun"
 require "minitest/mock"
+require "open3"
 require "socket"
 require_relative "../../lib/event_consumer/bundle"
 require_relative "../../lib/shopify_ledger/reconciliation"
@@ -205,6 +206,127 @@ class ShopifyPostgresTest < Minitest::Test
       assert_equal [["before"], ["during"]], @db.execute("SELECT webhook_id FROM inbox ORDER BY id")
     ensure
       ENV.delete("SHOPIFY_LEDGER_INBOX")
+    end
+  end
+
+  # Makes the database itself refuse to record a payment of this amount.
+  def reject_amount(amount, sqlstate:, only_once: false)
+    @db.execute("DROP SEQUENCE IF EXISTS rejections")
+    @db.execute("CREATE SEQUENCE rejections")
+    condition = only_once ? "nextval('rejections') = 1" : "true"
+    @db.execute(<<~SQL)
+      CREATE OR REPLACE FUNCTION reject_payment() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.amount = '#{amount}' AND #{condition} THEN
+          RAISE EXCEPTION 'payment rejected' USING ERRCODE = '#{sqlstate}';
+        END IF;
+        RETURN NEW;
+      END $$
+    SQL
+    @db.execute("CREATE TRIGGER reject_payment BEFORE INSERT ON transactions FOR EACH ROW EXECUTE FUNCTION reject_payment()")
+  end
+
+  def drain(run)
+    stdout, stderr, status = worker(run, "--drain")
+    [JSON.parse(stdout), status.exitstatus, stderr]
+  end
+
+  def inbox_rows(columns) = @db.execute("SELECT #{columns} FROM inbox ORDER BY id")
+
+  def test_a_delivery_the_database_rejects_does_not_stop_the_others_and_parks
+    ShopifyFixture.run do |run|
+      run.configure(max_attempts: 2)
+      { 1 => "13.00", 2 => "20.00", 3 => "30.00" }.each do |number, amount|
+        arrange_order(run, number, amount)
+        receive("d#{number}", number)
+      end
+      reject_amount("13.00", sqlstate: "23514")
+      counts, status, = drain(run)
+      assert_equal [2, 1, 0, 1], [*counts.values_at("processed", "retry", "parked"), status]
+      assert_equal "50.00", net(run)
+      @db.execute("UPDATE inbox SET next_attempt_at = 0")
+      counts, = drain(run)
+      assert_equal 1, counts.fetch("parked")
+      assert_equal [[0, 2], [1, 0], [1, 0]], inbox_rows("processed, attempts")
+    end
+  end
+
+  def test_data_postgres_cannot_store_defers_only_its_own_delivery
+    ShopifyFixture.run do |run|
+      run.admin.arrange(ALPHA, "OrderPayments", order_gid(1),
+                        { data: { order: { id: order_gid(1), transactionsCount: { count: 1, precision: "EXACT" },
+                                           transactions: [ShopifyFixture.transaction("gid://shopify/OrderTransaction/1", "SALE", "1.00",
+                                                                                     parent: "bad\u0000parent")] } } })
+      arrange_order(run, 2, "20.00")
+      receive("nul", 1)
+      receive("good", 2)
+      counts, _status, stderr = drain(run)
+      assert_equal [1, 1], counts.values_at("processed", "retry"), stderr
+      assert_equal [[0, 1], [1, 0]], inbox_rows("processed, attempts")
+    end
+  end
+
+  def test_a_deadlock_is_retried_without_using_an_attempt
+    ShopifyFixture.run do |run|
+      arrange_order(run, 1, "13.00")
+      receive("sale", 1)
+      reject_amount("13.00", sqlstate: "40P01", only_once: true)
+      stdout, stderr, = worker(run, "--once")
+      assert_equal({ "status" => "processed" }, JSON.parse(stdout), stderr)
+      assert_equal [[1, 0]], inbox_rows("processed, attempts")
+    end
+  end
+
+  def test_a_connection_lost_during_a_fetch_is_reopened_without_using_an_attempt
+    ShopifyFixture.run do |run|
+      run.configure(max_attempts: 1)
+      receive("sale", 1)
+      during_fetch(run, 1) do
+        @db.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity " \
+                    "WHERE datname = current_database() AND pid <> pg_backend_pid()")
+      end
+      stdout, stderr, = worker(run, "--once")
+      assert_equal({ "status" => "processed" }, JSON.parse(stdout), stderr)
+      assert_equal [[1, 0, nil]], inbox_rows("processed, attempts, claimed_by")
+      assert_equal 1, run.admin.requests.size
+    end
+  end
+
+  def test_a_failing_database_backs_a_delivery_off_without_using_an_attempt
+    ShopifyFixture.run do |run|
+      run.configure(max_attempts: 1)
+      arrange_order(run, 1, "13.00")
+      receive("sale", 1)
+      reject_amount("13.00", sqlstate: "53100") # disk full
+      counts, status, = drain(run)
+      assert_equal [1, 0, 1], [*counts.values_at("retry", "parked"), status]
+      assert_equal [[0, 0, nil, nil]], inbox_rows("processed, attempts, parked_at, claimed_by")
+      assert_operator inbox_rows("next_attempt_at").first.first, :>, database_time - 5
+      assert_match(/payment rejected/, inbox_rows("last_error").first.first)
+    end
+  end
+
+  def test_a_drain_stops_when_the_database_keeps_failing
+    ShopifyFixture.run do |run|
+      1.upto(8) do |number|
+        arrange_order(run, number, "13.00")
+        receive("d#{number}", number)
+      end
+      reject_amount("13.00", sqlstate: "53100")
+      counts, status, = drain(run)
+      assert_equal ["storage_error", 5, 1], [counts.fetch("status"), counts.fetch("retry"), status]
+      assert_equal 5, run.admin.requests.size
+    end
+  end
+
+  def test_an_unreachable_database_is_reported_without_a_backtrace
+    ShopifyFixture.run do |run|
+      _stdout, stderr, status = Open3.capture3(
+        run.instance_variable_get(:@environment).merge("SHOPIFY_LEDGER_POSTGRES_URL" => "postgres://postgres@127.0.0.1:1/ledger"),
+        File.join(ShopifyFixture::ROOT, "bin/shopify-pg-worker"), "--drain"
+      )
+      assert_equal 1, status.exitstatus, stderr
+      assert_match(/\Ashopify ledger: PG::ConnectionBad/, stderr)
     end
   end
 

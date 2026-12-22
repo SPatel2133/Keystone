@@ -182,7 +182,11 @@ module ShopifyLedger
         @db = db
       end
 
-      def connect = yield(@db)
+      def connect
+        @db.reset if @db.broken?
+        yield(@db)
+      end
+
       def transaction(db, &block) = db.transaction { block.call }
 
       def read(db)
