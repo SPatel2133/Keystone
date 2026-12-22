@@ -1,4 +1,6 @@
 require "sqlite3"
+require "timeout"
+require_relative "log"
 
 module ShopifyLedger
   class Storage
@@ -260,15 +262,106 @@ module ShopifyLedger
     end
 
     def self.transaction(db, before_commit: nil, after_commit: nil)
-      db.execute("BEGIN IMMEDIATE")
-      begin
-        result = yield
-        before_commit&.call
-        db.execute("COMMIT")
-        after_commit&.call
-        result
-      ensure
-        db.execute("ROLLBACK") if db.transaction_active?
+      Turnstile.pass(db.filename) do
+        db.execute("BEGIN IMMEDIATE")
+        begin
+          result = yield
+          before_commit&.call
+          db.execute("COMMIT")
+          after_commit&.call
+          result
+        ensure
+          db.execute("ROLLBACK") if db.transaction_active?
+        end
+      end
+    end
+
+    # A queue for writers. SQLite's own lock is only polled, so a writer that
+    # commits and begins again can keep every other one out until it gives up.
+    # Here each writer blocks on a lock file beside the ledger and is woken when
+    # the one ahead finishes. The kernel releases that lock when its holder
+    # exits, however it exits.
+    #
+    # This only orders writers; SQLite still does the locking. A writer that
+    # cannot use the queue goes straight to SQLite and waits out its busy
+    # timeout as it would without one.
+    module Turnstile
+      SUFFIX = ".turn".freeze
+      # A holder this slow is stuck or doing something long, such as a shop move.
+      # A webhook waits this long plus its busy timeout before it answers 503.
+      LIMIT = 1.0
+
+      class Expired < StandardError; end
+      private_constant :Expired
+
+      # Files whose holder outlasted LIMIT: nobody else waits for it again.
+      @stuck = {}
+      @unavailable = {}
+
+      class << self
+        def pass(database)
+          lock = open_lock(database) unless database.empty?
+          wait(lock, database) if lock
+          yield
+        ensure
+          lock&.close
+        end
+
+        private
+
+        def wait(lock, database)
+          if lock.flock(File::LOCK_EX | File::LOCK_NB)
+            @stuck.delete(database)
+          elsif !@stuck[database]
+            Timeout.timeout(LIMIT, Expired) { lock.flock(File::LOCK_EX) }
+          end
+        rescue Expired
+          @stuck[database] = true
+        rescue SystemCallError => error
+          unavailable(database, error) # A filesystem without locks.
+        end
+
+        # Locking needs no write access, so a user who can only read the lock
+        # file still takes turns with the one who created it.
+        def open_lock(database)
+          File.open("#{database}#{SUFFIX}", File::RDONLY)
+        rescue Errno::ENOENT
+          create_lock(database)
+        rescue SystemCallError => error
+          unavailable(database, error)
+        end
+
+        # Whoever may write the ledger must be able to read this, whatever the
+        # creator's umask says.
+        def create_lock(database)
+          ledger = File.stat(database)
+          lock = File.open("#{database}#{SUFFIX}", File::RDONLY | File::CREAT, 0o600)
+          share(lock, ledger)
+          lock
+        rescue SystemCallError => error
+          unavailable(database, error)
+        end
+
+        def share(lock, ledger)
+          lock.chown(nil, ledger.gid)
+        rescue Errno::EPERM
+          nil
+        ensure
+          begin
+            lock.chmod(ledger.mode & 0o666)
+          rescue Errno::EPERM
+            nil # Another user created it first, and has set it.
+          end
+        end
+
+        # Said once, because losing the queue only shows up as 503s under load.
+        def unavailable(database, error)
+          return if @unavailable[database]
+
+          @unavailable[database] = true
+          Log.event("ledger_turnstile_unavailable", database: File.basename(database), error: error.class.name)
+          nil
+        end
       end
     end
   end
