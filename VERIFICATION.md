@@ -36,7 +36,7 @@ The block in "Reproduce the integrated run" ran from a scratch directory whose p
 | Same query through the older `inbox_ready` index | range search plus temporary B-tree sort | 5.9 ms |
 | Full `bin/shopify-status` report for the shop | | 37 ms |
 
-Without the partial index, worker selection cost grew with parked history. That finding is why the worker names `INDEXED BY inbox_eligible`: SQLite's planner chose `inbox_ready` without statistics.
+Without the partial index, worker selection cost grew with parked history. That finding is why the worker names its indexes: SQLite's planner chose `inbox_ready` without statistics. Selection now goes shop by shop; see [five changes, measured](#five-changes-measured).
 
 ## Concurrent workers
 
@@ -69,6 +69,48 @@ Without the partial index, worker selection cost grew with parked history. That 
 | 4 | 400 | 6 | 109.1 | 28.4 | 118.2 | 1,535 |
 
 Every delivery was stored exactly once and processed, giving 400 transactions and net CAD 400.00. About 1.5–1.75% of attempts hit the webhook's 250 ms lock wait and got a retryable 503. That happened even with no workers running, so the senders were contending with each other under FULL synchronous commits. The slowest acknowledgment stayed well under Shopify's 5 s delivery timeout. A higher webhook ingest rate would need WAL mode or a server database. WAL was not adopted here because the documented durability and benchmark settings assume rollback-journal mode.
+
+## Webhook group commit
+
+The SQLite inbox now commits waiting deliveries as a group, and every ledger connection sets `PRAGMA fullfsync = ON`. macOS `fsync` can leave data in the drive cache; this setting flushes it. It has no effect on Linux.
+
+Measured on an Apple M5 (16 GiB, Ruby 3.4.13, SQLite 3.54.1) with `ruby benchmark/shopify_ingest.rb N 32 W`. **Both rows use `fullfsync`**, so they compare one commit per delivery with group commit at the same durability. Without the full flush, the old code reached about 1,840 ack/s with 8 senders on this machine, but an acknowledged delivery could still be in the drive cache.
+
+| 32 senders | Drain workers | Ack/s | p50 ms | p95 ms | 503s |
+| --- | --- | --- | --- | --- | --- |
+| One commit per delivery (3 × 200) | 0 | 72–74 | 432–439 | 463–475 | 0 |
+| Group commit (3 × 2,000) | 0 | 1,496–1,529 | 20–21 | 23–25 | 0 |
+| One commit per delivery (2 × 100) | 2 | 39–56 | 358–411 | 966–1,207 | 2–3 |
+| Group commit (2 × 400) | 2 | 110–181 | 23–46 | 327–348 | 64–288 |
+
+- **Why the group pauses:** the sqlite3 gem holds Ruby's global lock during a commit. In 30 commits (360 ms) another thread ran once. Without a short pause to collect requests, no group formed and throughput stayed at 73–76 ack/s.
+- **Low traffic:** a single sender gets no benefit (about 64 ack/s, p50 15 ms).
+- **Cost:** when workers hold the write lock past 250 ms, the whole group gets a retryable 503, so there are more of them. Raising the wait to 1 s did not reduce them reliably and lengthened the slowest acknowledgments, so it stays at 250 ms.
+
+**Killing the server under load.** `ruby benchmark/shopify_kill.rb 30 32 7` sent SIGKILL to the webhook server 30 times while 32 senders were posting. All 11,361 acknowledged deliveries were stored. Of 960 interrupted requests, 95 had been stored without an acknowledgment, and resending them created no duplicates. All 12,321 deliveries were stored once and processed, and totals were exact. SIGKILL does not simulate power loss.
+
+## Five changes, measured
+
+Apple M5 (16 GiB), Ruby 3.4.13, SQLite 3.54.1. "Before" is the previous release with `fullfsync` turned on, so both sides give the same durability. The Admin API is the local fake.
+
+| Change | Measured with | Before | After |
+| --- | --- | --- | --- |
+| Index on `(shop, order_id)` | Finding an order's other deliveries with 300,000 stored | 15 ms, growing with history | 0.02 ms, flat |
+| Write-ahead log, flushed every commit | One durable commit | 12.5 ms | 3.8 ms |
+| The same, with group commit | `shopify_ingest.rb 1000 32 0`, three runs | 72–74 ack/s, p95 463–475 ms | 2,464–2,512 ack/s, p95 14–16 ms |
+| Shops take turns with one index seek each | Claiming one delivery with 5,000 shops waiting | 31 ms (first version of this change) | 0.02 ms, flat |
+| Parallel fetches in one worker | `shopify_drain.rb 200 50 1 sqlite 16 1`, two runs after | 12.1 deliveries/s | 202–207 deliveries/s, still 200 fetches |
+| Shops take turns, with a slot limit | `shopify_isolation.rb 20 40 16`: 20 deliveries for a shop that times out, then 40 for a healthy one | Healthy shop done in 107.6 s | 0.42–0.43 s, two runs |
+| Simulated power loss | `SHOPIFY_POWER_LOSS_ORDERS=60`, `power_loss_test.rb` | Not tested | 2,628 cuts, all recovered |
+
+- **A trap in write-ahead logging.** This SQLite build defaults log mode to `synchronous = NORMAL`, which does not flush each commit. A commit then took 0.18 ms and could be lost after its webhook was acknowledged. Every connection now asks for `FULL`, including databases attached by a shop move, and a test checks the setting.
+- **Why the healthy shop waited so long before.** Deliveries were taken strictly by age, so the failing shop's older deliveries were picked again each time their backoff ended.
+- **What the power-loss test assumes.** It cuts the log at each frame boundary and at random bytes inside each frame, with and without garbage after the cut. Each cut must give exactly the state after some commit. It relies on the disk honouring flushes, and it does not cover damage to the main file during a checkpoint.
+- **With two workers running,** `shopify_ingest.rb 400 32 2` acknowledged 201–256/s, against 39–56/s before. Between 64 and 96 requests got a retryable 503, because a locked database fails a whole group. Writers still take turns, so this is the next bottleneck.
+- **SIGKILL under load.** `shopify_kill.rb 30 32 7` acknowledged 20,496 of 21,456 deliveries before the kills. None was lost, 304 had been stored without an acknowledgment, and resending created no duplicates.
+- **Not run here.** PostgreSQL gained the same index and nothing else. Its tests did not run on this machine.
+
+Tests: every file in `test/shopify` passed, 136 runs / 2,210 assertions, with 21 PostgreSQL tests skipped, and `bin/check` passed 29 / 483. `bin/shopify-fuzz` gained a parallel `drain` operation. On the final code, seeds 950000 (5 × 200) and 960000 (3 × 60 with `--processes`) had 0 failures.
 
 ## Edge cases, fleet commands and setup
 
