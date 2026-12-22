@@ -1,86 +1,33 @@
 require "minitest/autorun"
 require "tmpdir"
 require_relative "../../lib/event_consumer/bundle"
-require_relative "../../lib/shopify_ledger/inbox"
 require_relative "../../lib/shopify_ledger/move_shop"
-require_relative "../../lib/shopify_ledger/worker"
+require_relative "../support/power_loss"
 require_relative "../support/shopify_scenarios"
 
-# Simulates losing power. Everything flushed survives; the write-ahead log can
-# end at any later byte, with garbage after it. Cutting the log at every frame
-# boundary and inside every frame must always recover the ledger exactly as it
-# was after some commit, and never without a delivery already acknowledged.
+# Cutting the log at every frame boundary and inside every frame must always
+# recover the ledger exactly as it was after some commit, and never without a
+# delivery that was already acknowledged.
 class ShopifyPowerLossTest < Minitest::Test
   include ShopifyFixture
 
   ORDERS = Integer(ENV.fetch("SHOPIFY_POWER_LOSS_ORDERS", "12"))
-  LOG_HEADER = 32
-  FRAME = 24 + 4096
-
-  def state(db)
-    [db.execute("SELECT webhook_id, processed FROM inbox ORDER BY id"),
-     db.execute("SELECT transaction_id, amount FROM transactions ORDER BY transaction_id"),
-     db.execute("SELECT transaction_id, status FROM payment_events ORDER BY transaction_id")]
-  end
-
-  # Runs webhooks and worker steps, noting the flushed log size after each.
-  def history(run)
-    config_path = run.instance_variable_get(:@config_path)
-    config = ShopifyLedger::Config.read(config_path)
-    storage = ShopifyLedger::Storage.new(run.database)
-    observer = storage.open
-    observer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    original = File.binread(run.database)
-    log = "#{run.database}-wal"
-    inbox = ShopifyLedger::Inbox.new(storage, keep_open: true)
-    worker = ShopifyLedger::Worker.new(config)
-    points = [[0, state(observer)]]
-    note = -> { points << [File.size(log), state(observer)] }
-    ORDERS.times do |index|
-      gid = "gid://shopify/Order/#{1000 + index}"
-      run.admin.order([ShopifyFixture.transaction("gid://shopify/OrderTransaction/#{index + 1}", "SALE", "#{index}.25")], id: gid)
-      assert inbox.receive(shop: ALPHA, webhook_id: "w#{index}", topic: "orders/updated", order_id: gid)
-      note.call
-      next unless index.odd?
-
-      assert_equal "processed", worker.run_once
-      note.call
-    end
-    assert_equal original, File.binread(run.database), "every change is still in the log"
-    [original, File.binread(log), points]
-  ensure
-    observer&.close
-  end
 
   def test_every_cut_of_the_log_recovers_a_committed_state_with_all_acknowledged_deliveries
     saved = ENV.fetch("SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK", nil)
     ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = "1"
     ShopifyFixture.run do |run|
-      original, log, points = history(run)
-      random = Random.new(1)
-      frames = (log.bytesize - LOG_HEADER) / FRAME
-      cuts = (0..frames).flat_map do |frame|
-        boundary = LOG_HEADER + (frame * FRAME)
-        [[boundary, false], [boundary + random.rand(1...FRAME), false], [boundary + random.rand(1...FRAME), true]]
-      end
-      cuts = cuts.select { |offset, _| offset <= log.bytesize } + [[0, false], [random.rand(1...LOG_HEADER), false]]
+      recording = PowerLoss.record(run, orders: ORDERS)
+      cuts = recording.cuts
       Dir.mktmpdir do |directory|
-        path = File.join(directory, "after.sqlite3")
         cuts.each do |offset, garbage|
-          FileUtils.rm_f(["#{path}-wal", "#{path}-shm"])
-          File.binwrite(path, original)
-          tail = garbage ? random.bytes(FRAME) : ""
-          File.binwrite("#{path}-wal", log.byteslice(0, offset) + tail)
-          expected = points.reverse.find { |flushed, _| flushed <= offset }.last
-          SQLite3::Database.new(path) do |db|
-            db.execute("PRAGMA synchronous = OFF")
-            assert_equal expected, state(db), "log cut at byte #{offset} of #{log.bytesize}"
-            assert_equal "ok", db.get_first_value("PRAGMA integrity_check")
-          end
+          state, integrity = recording.recover(directory, offset, garbage)
+          assert_equal recording.expected(offset).state, state, "log cut at byte #{offset} of #{recording.log.bytesize}"
+          assert_equal "ok", integrity
         end
       end
       assert_operator cuts.size, :>, 100
-      puts "power loss: #{cuts.size} cuts, #{points.size - 1} acknowledged steps" if ENV["SHOPIFY_POWER_LOSS_ORDERS"]
+      puts "power loss: #{cuts.size} cuts, #{recording.points.size - 1} acknowledged steps" if ENV["SHOPIFY_POWER_LOSS_ORDERS"]
     end
   ensure
     saved ? ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = saved : ENV.delete("SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK")
