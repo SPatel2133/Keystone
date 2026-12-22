@@ -45,6 +45,9 @@ module ShopifyLedger
           SQL
           raise Refused, "delivery already processed" if updated.empty?
 
+          # PostgreSQL claims are leases, which can outlive their worker.
+          store.release(db, shop, webhook_id) if store.respond_to?(:release)
+
           describe(db.get_first_row("SELECT #{COLUMNS} FROM inbox WHERE shop = ? AND webhook_id = ?", [shop, webhook_id]))
         end
       end

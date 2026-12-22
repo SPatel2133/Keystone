@@ -437,6 +437,62 @@ class ShopifyPostgresTest < Minitest::Test
     end
   end
 
+  def test_an_operator_retry_frees_a_claim_left_by_a_worker_that_died
+    ShopifyFixture.run do |run|
+      arrange_order(run, 1, "10.00")
+      receive("sale", 1)
+      @db.execute("UPDATE inbox SET claimed_by = 'dead-machine', claimed_until = ?", [database_time + 3600])
+      stdout, = worker(run, "--once")
+      assert_equal({ "status" => "idle" }, JSON.parse(stdout))
+      worker(run, "deliveries", "retry", ALPHA, "sale")
+      stdout, = worker(run, "--once")
+      assert_equal({ "status" => "processed" }, JSON.parse(stdout))
+    end
+  end
+
+  def test_summary_of_a_shop_that_is_not_configured_is_an_error
+    ShopifyFixture.run do |run|
+      stdout, stderr, status = worker(run, "summary", "typo.myshopify.com")
+      refute status.success?
+      assert_empty stdout
+      assert_match(/shop is not configured/, stderr)
+    end
+  end
+
+  def test_an_order_the_database_cannot_record_is_parked_and_reconciliation_goes_on
+    ShopifyFixture.run do |run|
+      arrange_order(run, 1, "13.00")
+      arrange_order(run, 2, "20.00")
+      run.admin.page([order_gid(1), order_gid(2)])
+      reject_amount("13.00", sqlstate: "23514")
+      stdout, stderr, status = worker(run, "reconcile", ALPHA)
+      assert status.success?, stderr
+      assert_equal 1, JSON.parse(stdout).fetch("parked_orders")
+      assert_equal "20.00", net(run)
+      assert_equal [[order_gid(1)]], @db.execute("SELECT order_id FROM inbox WHERE parked_at IS NOT NULL")
+    end
+  end
+
+  def test_an_orders_payments_are_found_through_an_index
+    plan = @db.transaction do |db|
+      db.execute("SET LOCAL enable_seqscan = off")
+      db.execute("EXPLAIN SELECT amount FROM transactions WHERE shop = 'a' AND order_id = 'b'").flatten.join("\n")
+    end
+    assert_match(/transactions_by_shop_order/, plan)
+  end
+
+  def test_status_exports_prometheus_counts_for_postgres
+    ShopifyFixture.run do |run|
+      arrange_order(run, 1, "10.00")
+      receive("sale", 1)
+      worker(run, "--once")
+      stdout, _stderr, status = worker(run, "status", "--prometheus", ALPHA)
+      assert_equal 2, status.exitstatus
+      assert_includes stdout.lines.map(&:chomp), %(shopify_ledger_deliveries{shop="#{ALPHA}",state="processed"} 1)
+      refute_match(/10\.00/, stdout)
+    end
+  end
+
   def test_scratch_url_appends_search_path_with_or_without_existing_query
     assert_equal "postgres://user:pass@localhost/ledger?options=-csearch_path%3Dscratch",
                  ShopifyLedger::Postgres.scratch_url("postgres://user:pass@localhost/ledger", "scratch")

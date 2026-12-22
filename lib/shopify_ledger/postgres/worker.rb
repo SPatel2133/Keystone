@@ -16,10 +16,6 @@ module ShopifyLedger
       ELIGIBLE = "processed = 0 AND parked_at IS NULL AND next_attempt_at <= #{CLOCK} " \
                  "AND (claimed_until IS NULL OR claimed_until <= #{CLOCK})".freeze
       NEXT_SHOP = "SELECT MIN(shop) FROM inbox WHERE processed = 0 AND parked_at IS NULL AND shop > ?".freeze
-      # SQLSTATE classes that mean the delivery's data was refused: bad data,
-      # broken constraints, size limits and errors raised by triggers. Anything
-      # else is the database's own trouble and uses up no attempt.
-      DATA_ERRORS = %w[22 23 44 54 P0].freeze
       TRIES = 3
       # A drain stops after this many deliveries in a row hit a database
       # failure, rather than spending an Admin call on every one that waits.
@@ -37,7 +33,8 @@ module ShopifyLedger
       private
 
       def storage_errors = [PG::Error]
-      def describe(error) = "#{error.class}: #{error.message}".scrub.delete("\u0000")
+      # Text PostgreSQL will store, whatever bytes the error carried.
+      def message_of(error) = error.message.scrub.delete("\u0000")
       def halted? = @failures >= FAILURE_LIMIT
 
       def open_step
@@ -127,10 +124,9 @@ module ShopifyLedger
       rescue Admin::Error, Payments::Error => failure
         failed(delivery, failure)
       rescue PG::Error => failure
-        data_error?(failure) ? failed(delivery, failure) : postpone(delivery, failure)
+        Postgres.data_error?(failure) ? failed(delivery, failure) : postpone(delivery, failure)
       rescue ArgumentError => failure
-        # The driver refuses a NUL byte before PostgreSQL sees it.
-        raise unless failure.message.include?("null byte")
+        raise unless Postgres.data_error?(failure)
 
         failed(delivery, failure)
       end
@@ -177,11 +173,6 @@ module ShopifyLedger
         end
       end
 
-      def data_error?(error)
-        state = error.respond_to?(:result) && error.result&.error_field(PG::Result::PG_DIAG_SQLSTATE)
-        state ? DATA_ERRORS.include?(state[0, 2]) : false
-      end
-
       # The delivery's own fault: use up an attempt.
       def failed(delivery, error)
         @failures = 0
@@ -197,7 +188,7 @@ module ShopifyLedger
         now = Time.now.to_i
         # The attempts guard drops a stale failure after an operator retry, and
         # the owner guard after another worker took over an expired claim.
-        values = [describe(error), self.class.delay(attempts), parked ? now : nil, now,
+        values = [message_of(error), self.class.delay(attempts), parked ? now : nil, now,
                   delivery.id, attempts, delivery.requeues, @owner]
         updated = @db.execute(<<~SQL, values)
           UPDATE inbox SET attempts = attempts + 1, last_error = ?, next_attempt_at = #{CLOCK} + ?, parked_at = ?,
@@ -213,7 +204,7 @@ module ShopifyLedger
       # Backs the delivery off without using up an attempt.
       def postpone(delivery, error)
         @failures += 1
-        values = [describe(error), self.class.delay(delivery.attempts), Time.now.to_i,
+        values = [message_of(error), self.class.delay(delivery.attempts), Time.now.to_i,
                   delivery.id, delivery.requeues, @owner]
         updated = with_retries do
           @db.execute(<<~SQL, values)
@@ -233,7 +224,7 @@ module ShopifyLedger
       # The claim lapses by itself, and the delivery is fetched again.
       def unrecorded_failure(delivery, error)
         @failures += 1
-        Log.event("delivery_retry_unrecorded", error: describe(error))
+        Log.event("delivery_retry_unrecorded", error: "#{error.class}: #{message_of(error)}")
         Outcome.new("retry", delivery, nil, nil, error)
       end
 

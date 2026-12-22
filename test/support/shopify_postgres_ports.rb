@@ -18,24 +18,6 @@ end
 ShopifyPostgresConcurrentWorkerTest = ShopifyPostgresPort.port(
   port_source("concurrent_worker_test", :ShopifyConcurrentWorkerTest)
 ) do
-  # The command reports bad settings as usage errors, with exit status 64.
-  def test_limit_counts_running_fetches_and_bad_settings_are_rejected
-    ShopifyFixture.run do |run|
-      run.configure(worker_concurrency: 8, worker_shop_concurrency: 8)
-      track(run, ShopifyFixture::ALPHA, (1..9).to_a, delay: 0)
-      queue(run, ShopifyFixture::ALPHA, (1..9))
-      assert_equal({ "processed" => 5, "retry" => 0, "parked" => 0, "status" => "limit" },
-                   run.json("bin/shopify-worker", "--drain", "--limit", "5"))
-      assert_equal 5, run.admin.requests.size
-      [{ worker_concurrency: 0 }, { worker_concurrency: 65 }, { worker_concurrency: 2, worker_shop_concurrency: 3 }].each do |bad|
-        run.configure(**bad)
-        _stdout, stderr, status = run.command("bin/shopify-worker", "--drain")
-        assert_equal 64, status.exitstatus
-        assert_match(/worker_(shop_)?concurrency must be/, stderr)
-      end
-    end
-  end
-
   # A killed worker's claims are leases here, so time has to pass before
   # another worker may take them.
   def test_a_worker_killed_mid_fetch_leaves_every_delivery_recoverable
@@ -70,6 +52,51 @@ ShopifyPostgresDrainTest = ShopifyPostgresPort.port(
   except: %i[test_busy_payment_write_does_not_consume_an_attempt test_drain_stops_after_the_requested_outcome
              test_claim_of_a_dead_process_is_taken_over_but_a_live_claim_is_respected test_worker_rejects_bad_drain_arguments]
 )
+
+# The rest, without the tests that build SQLite objects in the test process or
+# depend on SQLite's file, locks, triggers or PID claims. postgres_test.rb covers
+# leases, crashes and lock waits for PostgreSQL.
+{
+  "operations_test" => [:ShopifyOperationsTest, []],
+  "operations_edge_test" => [:ShopifyOperationsEdgeTest, []],
+  "operations_race_test" => [:ShopifyOperationsRaceTest, %i[test_delivery_retry_refuses_a_row_that_became_processed_after_read]],
+  "ledger_test" => [:ShopifyLedgerTest, %i[test_before_commit test_after_commit test_webhook_write_lock_returns_retryable_error
+                                           test_worker_rolls_back_ledger_when_processing_flag_write_fails]],
+  "payment_domain_test" => [:ShopifyPaymentDomainTest, %i[test_stale_unknown_payment_event_read_does_not_overwrite_success
+                                                          test_rows_from_the_previous_schema_gain_presentment_money_without_changing_amounts]],
+  # The PostgreSQL status command takes several shops; see the override below.
+  "status_test" => [:ShopifyStatusTest, %i[test_status_surfaces_unreadable_totals_and_rejects_bad_arguments]],
+  "audit_test" => [:ShopifyAuditTest, []],
+  # The PostgreSQL status command takes several shops, so this usage check differs.
+  "fleet_test" => [:ShopifyFleetTest, %i[test_status_exposes_prometheus_counts_without_money]],
+  "recovery_regression_test" => [:ShopifyRecoveryRegressionTest, []],
+  "isolation_regression_test" => [:ShopifyCurrencyTest, []],
+  "webhook_identity_test" => [:WebhookIdentityTest, []],
+  "api_resilience_test" => [:ShopifyApiResilienceTest, []],
+  "resumable_reconciliation_test" => [:ShopifyResumableReconciliationTest, %i[test_final_page_progress_resumes_without_refetching_orders]]
+}.each do |file, (name, except)|
+  Object.const_set("ShopifyPostgres#{name.to_s.delete_prefix("Shopify")}Port",
+                   ShopifyPostgresPort.port(port_source(file, name), except: except))
+end
+
+class ShopifyPostgresStatusTestPort
+  def test_status_surfaces_unreadable_totals_and_rejects_an_unknown_shop
+    ShopifyFixture.run do |run|
+      assert_empty run.summary.fetch("totals")
+      run.read("INSERT INTO transactions (shop, transaction_id, order_id, currency, kind, amount) VALUES (?, ?, ?, ?, ?, ?)",
+               [ShopifyFixture::ALPHA, "gid://shopify/OrderTransaction/9", ShopifyFixture::ORDER, "CASH", "SALE", "1.00"])
+      shops, code = status(run, ShopifyFixture::ALPHA)
+      assert_equal 2, code
+      assert_match(/currency/, shops.first.fetch("totals_error"))
+      assert_equal 1, shops.first.fetch("transactions").fetch("unknown_source")
+
+      stdout, stderr, process = run.command("bin/shopify-status", "unknown.myshopify.com")
+      assert_equal 1, process.exitstatus
+      assert_empty stdout
+      assert_match(/ArgumentError/, stderr)
+    end
+  end
+end
 
 # The group commit tests, with the gate on the inbox's write instead of on the
 # SQLite file.

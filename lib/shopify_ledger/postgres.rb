@@ -101,13 +101,28 @@ module ShopifyLedger
     MIGRATIONS = [
       SCHEMA,
       # Each shop's oldest unfinished delivery, for shops taking turns.
-      ["CREATE INDEX IF NOT EXISTS inbox_unfinished_by_shop ON inbox (shop, id) WHERE processed = 0 AND parked_at IS NULL"]
+      ["CREATE INDEX IF NOT EXISTS inbox_unfinished_by_shop ON inbox (shop, id) WHERE processed = 0 AND parked_at IS NULL"],
+      # One order's payments, for audits and payment review.
+      ["CREATE INDEX IF NOT EXISTS transactions_by_shop_order ON transactions (shop, order_id)"]
     ].freeze
     # How long an upgrade waits for a busy table before giving up, so it does
     # not leave webhooks and workers queued behind it.
     MIGRATION_LOCK_TIMEOUT_MS = 2000
+    # SQLSTATE classes that mean the data was refused: bad data, broken
+    # constraints, size limits and errors raised by triggers. Anything else is
+    # the database's own trouble.
+    DATA_ERRORS = %w[22 23 44 54 P0].freeze
     TABLES = %w[inbox transactions payment_events checkpoints reconciliation_starts reconciliation_runs
                 schema_migrations].freeze
+
+    # Whether this failure is the fault of the data being stored.
+    def self.data_error?(error)
+      # The driver refuses a NUL byte before PostgreSQL sees it.
+      return error.message.include?("null byte") if error.is_a?(ArgumentError)
+
+      state = error.respond_to?(:result) && error.result&.error_field(PG::Result::PG_DIAG_SQLSTATE)
+      state ? DATA_ERRORS.include?(state[0, 2]) : false
+    end
 
     def self.scratch_schema_name
       "shopify_ledger_scratch_#{Process.pid}_#{SecureRandom.hex(4)}"
@@ -227,7 +242,22 @@ module ShopifyLedger
         yield(@db)
       end
 
-      def transaction(db, &block) = db.transaction { block.call }
+      # Data PostgreSQL refuses is reported as bad payment data, so
+      # reconciliation parks that order and goes on with the rest.
+      def transaction(db)
+        db.transaction { yield }
+      rescue PG::Error, ArgumentError => error
+        raise unless Postgres.data_error?(error)
+
+        raise Payments::Error, "PostgreSQL refused to record this: #{error.message.scrub}"
+      end
+
+      # An operator's retry frees a claim whose worker may have died, so the
+      # delivery need not wait for the lease to end.
+      def release(db, shop, webhook_id)
+        db.execute("UPDATE inbox SET claimed_by = NULL, claimed_until = NULL WHERE shop = ? AND webhook_id = ? AND processed = 0",
+                   [shop, webhook_id])
+      end
 
       def read(db)
         db.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
