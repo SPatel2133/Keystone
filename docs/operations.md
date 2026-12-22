@@ -70,6 +70,14 @@ If this machine's clock was ahead during a run, `bin/shopify-status` says the
 checkpoint is in the future. Fix the clock and reconcile: the scan restarts from
 the last window that had really ended.
 
+## Files beside the ledger
+
+SQLite keeps `-wal` and `-shm` files next to the ledger while it is in use. Keystone
+adds a small `.turn` file, a queue that lets writers take turns instead of fighting
+for SQLite's lock. It holds no data and is safe to leave in place. If it cannot be
+used, for example on a filesystem without locks, everything still works, more slowly
+under load, and the log says `ledger_turnstile_unavailable` once.
+
 ## Routing shops to databases and moving a shop
 
 A config can name extra SQLite files and route shops to them:

@@ -20,6 +20,10 @@ The reasons behind the Shopify ledger's main design choices, with their trade-of
 
 **Write-ahead logging can quietly weaken durability.** Switching the journal made commits look 70 times faster, which was too good. This SQLite build defaults log mode to `synchronous = NORMAL`, so commits were not flushed and a power cut could drop acknowledged webhooks. Asking for `FULL` gives 3.8 ms per commit instead of 12.5 ms, and it is a real flush.
 
+**Writers in line.** SQLite allows one writer at a time, and its lock is only polled. A worker that commits and begins again straight away can keep the webhook server waiting until it gives up, and with two workers running intake fell to a tenth of its normal rate. Writers now queue on a lock file, so each is woken when the one ahead finishes, and the kernel releases the lock if its holder dies. The queue only orders writers. SQLite still does the locking, so a writer that cannot use the queue is slower, never wrong.
+
+**A faster option that was turned down.** Letting workers commit without a full flush raised throughput further. The inbox survives a power cut, so the lost payments would have been fetched again, but until then a shop's total would have gone backwards. A ledger should not do that, so every commit is flushed.
+
 **Fleet operations.** `bin/reconcile --all` runs shop by shop and records each failure separately. One merchant's revoked token or outage cannot stall reconciliation for the rest, and the failed run stays resumable. `bin/shopify-status --prometheus` exports counts and ages but deliberately leaves out money: metric samples are floats, and totals must stay exact strings.
 
 **One bad order.** Reconciliation used to stop at the first order it could not record and resume at the same page next time, so that shop's missed webhooks were never repaired again. Such an order is now parked, like a delivery that keeps failing, and the page continues. The distinction that matters is whose fault it is: bad data belongs to one order, while a refused token or an outage affects the whole shop and still stops the run.

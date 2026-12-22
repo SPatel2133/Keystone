@@ -24,7 +24,7 @@ Everything else is optional:
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `worker_concurrency` | 1 | Orders one worker fetches at the same time, up to 64 |
+| `worker_concurrency` | 1 | Orders one worker or reconciliation fetches at the same time, up to 64 |
 | `worker_shop_concurrency` | half of that | How many of those one shop can hold |
 | `max_attempts` | 12 | Failed attempts before a delivery is parked |
 | `api_attempts` | 3 | Tries per Shopify request, up to 10 |
