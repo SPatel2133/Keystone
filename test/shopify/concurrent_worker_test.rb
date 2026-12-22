@@ -101,6 +101,26 @@ class ShopifyConcurrentWorkerTest < Minitest::Test
     end
   end
 
+  def test_a_delivery_that_arrives_during_a_slow_fetch_does_not_wait_for_it
+    ShopifyFixture.run do |run|
+      run.configure(worker_concurrency: 4)
+      release = Queue.new
+      run.admin.arrange(ALPHA, "OrderPayments", order(1), body(1)) { release.pop }
+      run.admin.arrange(BETA, "OrderPayments", order(2), body(2))
+      queue(run, ALPHA, [1])
+      stdin, stdout, stderr, waiter = run.spawn("bin/shopify-worker", "--drain")
+      stdin.close
+      deadline = Time.now + 8
+      sleep 0.02 until run.admin.requests.size == 1 || Time.now > deadline
+      queue(run, BETA, [2])
+      sleep 0.02 until processed(run, BETA) == 1 || Time.now > deadline
+      assert_equal [0, 1], [processed(run, ALPHA), processed(run, BETA)]
+      release.close
+      assert waiter.value.success?, stderr.read
+      assert_equal 2, JSON.parse(stdout.read).fetch("processed")
+    end
+  end
+
   def test_a_failing_shop_drops_to_one_slot_until_it_recovers
     ShopifyFixture.run do |run|
       run.configure(worker_concurrency: 4, worker_shop_concurrency: 4)
@@ -208,6 +228,18 @@ class ShopifyConcurrentWorkerTest < Minitest::Test
       run.json("bin/shopify-worker", "--drain")
       assert_equal [[30, 0]], run.read("SELECT SUM(processed), COUNT(claimed_by) FROM inbox")
       assert_equal "30.00", run.summary.fetch("totals").first.fetch("net")
+    end
+  end
+
+  def test_a_delivery_retried_by_an_operator_during_its_fetch_does_not_stay_claimed
+    ShopifyFixture.run do |run|
+      queue(run, ALPHA, [1])
+      run.admin.arrange(ALPHA, "OrderPayments", order(1), { errors: [{ message: "gone" }] }, code: 404) do
+        run.json("bin/shopify-deliveries", "retry", ALPHA, "w-1") if run.read("SELECT requeues FROM inbox") == [[0]]
+        run.admin.arrange(ALPHA, "OrderPayments", order(1), body(1))
+      end
+      assert_equal 1, run.json("bin/shopify-worker", "--drain").fetch("processed")
+      assert_equal [[1, nil, nil]], run.read("SELECT processed, claimed_by, claimed_until FROM inbox")
     end
   end
 

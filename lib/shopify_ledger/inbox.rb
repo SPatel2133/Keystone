@@ -19,9 +19,11 @@ module ShopifyLedger
     Entry = Struct.new(:row, :done, :inserted, :error)
 
     # With keep_open, one connection serves every group until the file changes.
-    def initialize(storage, keep_open: false)
+    # on_group is told how many deliveries each successful commit stored.
+    def initialize(storage, keep_open: false, on_group: nil)
       @storage = storage
       @keep_open = keep_open
+      @on_group = on_group
       @mutex = Mutex.new
       @finished = ConditionVariable.new
       @pending = []
@@ -36,6 +38,11 @@ module ShopifyLedger
 
       after_commit&.call if entry.inserted
       entry.inserted
+    end
+
+    def close
+      @db&.close
+      @db = nil
     end
 
     private
@@ -68,10 +75,9 @@ module ShopifyLedger
       failure = RuntimeError.new("commit interrupted")
       gather
       batch = @mutex.synchronize { @pending.shift(MAX_BATCH) }
-      connect do |db|
-        Storage.transaction(db) { batch.each { |entry| store(db, entry) } }
-      end
+      write(batch)
       failure = nil
+      @on_group&.call(batch.size)
     rescue StandardError => error
       failure = error
     ensure
@@ -86,11 +92,20 @@ module ShopifyLedger
       end
     end
 
+    # Stores one group in a single commit. Postgres::Inbox replaces this.
+    def write(batch)
+      connect do |db|
+        Storage.transaction(db) { batch.each { |entry| store(db, entry) } }
+      end
+    end
+
     # Only the committing thread calls this, so the connection is never shared.
     def connect(&block)
       return @storage.connect(&block) unless @keep_open
 
       if @db && @storage.identity != @identity
+        raise Storage::Replaced if @log && @storage.identity("-wal") == @log
+
         @db.close
         @db = nil
       end
@@ -98,7 +113,7 @@ module ShopifyLedger
         @db = @storage.open
         @identity = @storage.identity
       end
-      yield @db
+      yield(@db).tap { @log = @storage.identity("-wal") }
     end
 
     # A conflicting identity fails only its own request, not the group.

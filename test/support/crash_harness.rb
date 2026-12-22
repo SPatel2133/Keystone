@@ -5,7 +5,10 @@ require "tmpdir"
 
 module CrashHarness
   SEAMS = %w[before_commit after_commit_before_ack].freeze
-  CLEAN_ENV = { "BUNDLE_GEMFILE" => nil, "RUBYOPT" => nil }.freeze
+  # Everything Bundler hands down to child processes. The commands under test
+  # load their own bundle, as they do when started from a shell. Clearing only
+  # part of it can load two copies of Bundler, which fails.
+  CLEAN_ENV = %w[BUNDLE_BIN_PATH BUNDLE_GEMFILE BUNDLER_SETUP BUNDLER_VERSION RUBYLIB RUBYOPT].to_h { |name| [name, nil] }.freeze
 
   def self.capture(directory, executable, *arguments, input: "")
     Open3.capture3(CLEAN_ENV, [executable, executable], *arguments,

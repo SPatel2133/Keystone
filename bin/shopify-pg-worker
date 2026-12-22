@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-# PostgreSQL worker: bin/shopify-pg-worker --once | --drain | reconcile SHOP | status [SHOP...] | summary SHOP
+# PostgreSQL worker and tools; an unknown argument prints every command.
 # Needs SHOPIFY_LEDGER_POSTGRES_URL and `bundle config set --local with postgres`.
 require_relative "../lib/event_consumer/bundle"
 require_relative "../lib/shopify_ledger/postgres"
@@ -13,4 +13,10 @@ rescue ShopifyLedger::Admin::Error, ShopifyLedger::Payments::Error, ShopifyLedge
 rescue ArgumentError, LoadError => error
   warn "shopify ledger: #{error.message}"
   exit 64
+rescue StandardError => error
+  # PostgreSQL is down or refused a command.
+  raise unless defined?(PG::Error) && error.is_a?(PG::Error)
+
+  warn "shopify ledger: #{error.class}: #{error.message}"
+  exit 1
 end

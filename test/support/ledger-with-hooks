@@ -2,7 +2,11 @@
 require_relative "../../lib/event_consumer/bundle"
 require_relative "../../lib/event_consumer/cli"
 
-kill_self = -> { Process.kill("KILL", Process.pid) }
+# A signal sent to oneself can take a moment on macOS; sleep so nothing after it runs.
+kill_self = lambda do
+  Process.kill("KILL", Process.pid)
+  sleep
+end
 exit EventConsumer::CLI.run(hooks: {
   "before_commit" => kill_self,
   "after_commit_before_ack" => kill_self

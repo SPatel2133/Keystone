@@ -1,5 +1,9 @@
 require "minitest/autorun"
+require "socket"
+require "stringio"
+require "zlib"
 require_relative "../../lib/event_consumer/bundle"
+require_relative "../../lib/shopify_ledger/admin"
 require_relative "../support/shopify_scenarios"
 
 class ShopifyApiResilienceTest < Minitest::Test
@@ -17,6 +21,7 @@ class ShopifyApiResilienceTest < Minitest::Test
     [
       [429, { errors: [{ message: "Throttled" }] }],
       [200, { errors: [{ message: "Throttled", extensions: { code: "THROTTLED" } }] }],
+      [200, { data: { order: nil }, errors: [{ message: "Internal error", extensions: { code: "INTERNAL_SERVER_ERROR" } }] }],
       [502, "<html>bad gateway</html>"]
     ].each do |code, body|
       ShopifyFixture.run do |run|
@@ -139,5 +144,83 @@ class ShopifyApiResilienceTest < Minitest::Test
     assert_equal [0.25, 0.5, 1.0, 2.0, 2.0], (1..5).map { |attempt| ShopifyLedger::Admin.delay(attempt) }
     assert_equal 1.5, ShopifyLedger::Admin.delay(1, 1.5)
     assert_equal 2.0, ShopifyLedger::Admin.delay(1, 600)
+  end
+  # A one-request-at-a-time server that writes whatever the block writes.
+  def raw_server
+    listener = TCPServer.new("127.0.0.1", 0)
+    thread = Thread.new do
+      loop do
+        socket = listener.accept
+        length = 0
+        while (line = socket.gets) && line != "\r\n"
+          length = line.split.last.to_i if line.downcase.start_with?("content-length:")
+        end
+        socket.read(length)
+        yield socket
+      rescue IOError, SystemCallError
+        break if listener.closed?
+      ensure
+        socket&.close
+      end
+    end
+    yield_endpoint = "http://127.0.0.1:#{listener.addr[1]}#{PATH}"
+    [yield_endpoint, -> { listener.close; thread.kill.join }]
+  end
+
+  def client(endpoint, **options)
+    previous = ENV.fetch("SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK", nil)
+    ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = "1"
+    config = ShopifyLedger::Config.new({ "database" => "l.sqlite3", "secret" => "s", "api_attempts" => 1,
+                                         "api_read_timeout" => 0.5,
+                                         "shops" => { ALPHA => { "token" => "t", "endpoint" => endpoint } } }, "/tmp")
+    ShopifyLedger::Admin.new(config, ALPHA, **options)
+  ensure
+    ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = previous
+  end
+
+  EMPTY_ORDER = JSON.generate(data: { order: { id: ORDER, transactions: [],
+                                               transactionsCount: { count: 0, precision: "EXACT" } } })
+
+  # Each byte arrives well within the read timeout, for far longer than the
+  # open, write and read timeouts together.
+  def test_a_dripped_reply_cannot_outlast_the_request_deadline
+    { "headers" => "HTTP/1.1 200 OK\r\n", "body" => "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" }.each do |part, start|
+      endpoint, stop = raw_server do |socket|
+        socket.write(start)
+        600.times do
+          sleep 0.1
+          socket.write(part == "headers" ? "X: 1\r\n" : " ")
+        end
+      end
+      begin
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        error = assert_raises(ShopifyLedger::Admin::Transient, part) { client(endpoint).order_transactions(ORDER) }
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        assert_match(/request failed/, error.message)
+        assert_operator elapsed, :<, 40, part
+      ensure
+        stop.call
+      end
+    end
+  end
+
+  def test_a_reply_over_the_cap_is_refused_even_when_compressed
+    padded = EMPTY_ORDER + (" " * 2_000_000)
+    compressed = StringIO.new(+"".b).tap { |io| Zlib::GzipWriter.wrap(io) { |gzip| gzip.write(padded) } }.string
+    [["", padded], ["Content-Encoding: gzip\r\n", compressed]].each do |encoding, payload|
+      endpoint, stop = raw_server do |socket|
+        socket.write("HTTP/1.1 200 OK\r\n#{encoding}Content-Length: #{payload.bytesize}\r\n\r\n")
+        socket.write(payload)
+      end
+      begin
+        error = assert_raises(ShopifyLedger::Admin::Transient) do
+          client(endpoint, max_response_bytes: 1_000_000).order_transactions(ORDER)
+        end
+        assert_equal "Admin API response exceeded 1000000 bytes", error.message
+        assert_equal [], client(endpoint, max_response_bytes: 3_000_000).order_transactions(ORDER)
+      ensure
+        stop.call
+      end
+    end
   end
 end

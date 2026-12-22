@@ -124,6 +124,28 @@ class ShopifyDrainTest < Minitest::Test
     previous_http_setting ? ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = previous_http_setting : ENV.delete("SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK")
   end
 
+  # A full disk is not the delivery's fault, so it must not end up parked.
+  def test_a_storage_failure_while_recording_does_not_use_up_an_attempt
+    previous_http_setting = ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"]
+    ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = "1"
+    [1, 4].each do |concurrency|
+      ShopifyFixture.run do |run|
+        run.configure(max_attempts: 1, worker_concurrency: concurrency)
+        arrange_orders(run, 1)
+        config_path = run.instance_variable_get(:@config_path)
+        config = ShopifyLedger::Config.new(JSON.parse(File.read(config_path)), File.dirname(config_path))
+        full = ->(*, **) { raise SQLite3::FullException, "database or disk is full" }
+        ShopifyLedger::Payments.stub(:apply, full) do
+          assert_equal "storage_error", ShopifyLedger::Worker.new(config).drain.fetch("status")
+        end
+        assert_equal [[0, 0, nil]], run.read("SELECT processed, attempts, parked_at FROM inbox")
+        assert_equal 1, ShopifyLedger::Worker.new(config).drain.fetch("processed")
+      end
+    end
+  ensure
+    previous_http_setting ? ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = previous_http_setting : ENV.delete("SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK")
+  end
+
   def test_drain_stops_after_the_requested_outcome
     previous_http_setting = ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"]
     ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = "1"

@@ -1,6 +1,8 @@
 require "minitest/autorun"
 require_relative "../../lib/event_consumer/bundle"
 require_relative "../../lib/shopify_ledger/payments"
+require_relative "../../lib/shopify_ledger/storage"
+require_relative "../../lib/shopify_ledger/payments"
 require_relative "../support/shopify_fixture"
 
 class ShopifyPaymentDomainTest < Minitest::Test

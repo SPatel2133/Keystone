@@ -54,7 +54,8 @@ class ShopifyResumableReconciliationTest < Minitest::Test
       arrange_three_pages(run)
       run.admin.arrange(ALPHA, "ReconcileOrders", "page-3", OUTAGE, code: 503)
       run.reconcile(success: false)
-      # The saved cursor is rejected again on resume, as an expired cursor would be.
+      # Shopify refuses the saved cursor on resume, as it would once it expired.
+      run.admin.arrange(ALPHA, "ReconcileOrders", "page-3", { errors: [{ message: "Invalid cursor for current pagination sort." }] })
       run.reconcile(success: false)
       assert_equal [["failed", 0, 2, nil, 2]], runs(run)
 

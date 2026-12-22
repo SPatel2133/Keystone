@@ -18,6 +18,13 @@ module ShopifyFixture
   SECRET = "synthetic-shopify-test-secret".freeze
   PATH = "/admin/api/2026-10/graphql.json".freeze
 
+  # bin/shopify-check and bin/shopify-fuzz skip the slow drive-cache flush, here
+  # and in every process a test starts. Set SHOPIFY_TEST_SKIP_DRIVE_FLUSH=0 to keep it.
+  SKIP_DRIVE_FLUSH = ENV["SHOPIFY_TEST_SKIP_DRIVE_FLUSH"] == "1"
+  require_relative "skip_drive_flush" if SKIP_DRIVE_FLUSH
+  # A load path can contain spaces; an option in RUBYOPT cannot.
+  CHILD_ENV = SKIP_DRIVE_FLUSH ? { "RUBYLIB" => __dir__, "RUBYOPT" => "-rskip_drive_flush" }.freeze : {}.freeze
+
   def self.transaction(id, kind, amount, currency = "CAD", status = "SUCCESS", presentment: nil, parent: nil)
     presentment ||= [amount, currency]
     { id: id, kind: kind, status: status, parentTransaction: parent && { id: parent },
@@ -121,7 +128,7 @@ module ShopifyFixture
       config_path = File.join(directory, "config.json")
       @config_path = config_path
       configure
-      @environment = CrashHarness::CLEAN_ENV.merge("SHOPIFY_LEDGER_CONFIG" => config_path,
+      @environment = CrashHarness::CLEAN_ENV.merge(CHILD_ENV).merge("SHOPIFY_LEDGER_CONFIG" => config_path,
                                                     "SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK" => "1",
                                                     "SHOPIFY_LEDGER_PORT" => "0")
     end

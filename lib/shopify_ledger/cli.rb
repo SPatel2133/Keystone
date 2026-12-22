@@ -12,6 +12,7 @@ module ShopifyLedger
       return status(arguments) if command == :status
       return audit(arguments) if command == :audit
       return backup(arguments) if command == :backup
+      return restore(arguments) if command == :restore
       if command == :maintain
         raise ArgumentError, "usage: bin/shopify-maintain" unless arguments.empty?
 
@@ -40,8 +41,7 @@ module ShopifyLedger
         puts JSON.generate(shop: shop, totals: totals)
       else
         require_relative "reconciliation"
-        checkpoint = Reconciliation.new(config).run(shop)
-        puts JSON.generate(shop: shop, synced_through: checkpoint)
+        puts JSON.generate(reconcile(config, shop))
       end
       0
     rescue StandardError => error
@@ -99,11 +99,17 @@ module ShopifyLedger
       0
     end
 
+    def self.reconcile(config, shop)
+      reconciliation = Reconciliation.new(config)
+      result = { shop: shop, synced_through: reconciliation.run(shop) }
+      result.merge(reconciliation.leftovers)
+    end
+
     def self.reconcile_all
       require_relative "reconciliation"
       config = Config.load
       results = config.shops.map do |shop|
-        { shop: shop, synced_through: Reconciliation.new(config).run(shop) }
+        reconcile(config, shop)
       rescue StandardError => error
         { shop: shop, error: "#{error.class}: #{error.message}" }
       end
@@ -121,6 +127,19 @@ module ShopifyLedger
       0
     rescue Backup::Refused => error
       warn "shopify ledger: backup refused: #{error.message}"
+      1
+    end
+
+    def self.restore(arguments)
+      require_relative "restore"
+      raise ArgumentError, "usage: bin/shopify-restore BACKUP" unless arguments.size == 1
+
+      config = Config.load
+      restore = Restore.new(config, database: config.database_named(ENV["SHOPIFY_LEDGER_DATABASE"]))
+      puts JSON.generate(restore.run(arguments.first))
+      0
+    rescue Restore::Refused => error
+      warn "shopify ledger: restore refused: #{error.message}"
       1
     end
 

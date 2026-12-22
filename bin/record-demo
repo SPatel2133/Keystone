@@ -1,0 +1,14 @@
+#!/usr/bin/env ruby
+# Records real runs of the ledger for the page in docs/demo. The page only
+# replays this file. demo_page_test.rb checks that a fresh run still matches it.
+ENV["SHOPIFY_TEST_SKIP_DRIVE_FLUSH"] ||= "1"
+require_relative "../lib/event_consumer/bundle"
+require_relative "../test/support/demo_recorder"
+
+abort "usage: bin/record-demo" unless ARGV.empty?
+
+meta = { recorded_on: Time.now.utc.strftime("%Y-%m-%d"), ruby: RUBY_VERSION, sqlite: SQLite3::SQLITE_VERSION, shopify: "simulated" }
+path = File.expand_path("../docs/demo/data.json", __dir__)
+Dir.mkdir(File.dirname(path)) unless Dir.exist?(File.dirname(path))
+File.write(path, "#{JSON.generate({ meta: meta }.merge(DemoRecorder.record))}\n")
+puts "recorded #{path.delete_prefix("#{Dir.pwd}/")} (#{File.size(path)} bytes)"

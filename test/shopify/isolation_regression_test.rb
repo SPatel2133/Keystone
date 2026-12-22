@@ -41,8 +41,8 @@ class ShopifyCurrencyTest < Minitest::Test
       assert_equal [[SALE, "CAD"]], run.read("SELECT transaction_id, currency FROM transactions")
 
       run.admin.order([ShopifyFixture.transaction(SALE, "SALE", "100.00", "USD")])
-      failure = run.reconcile(success: false)
-      assert_match(/conflict/, failure.fetch("stderr"))
+      assert_equal 1, run.reconcile.fetch("parked_orders")
+      assert_equal [[ORDER, 1]], run.read("SELECT order_id, last_error LIKE '%conflict%' FROM inbox WHERE parked_at IS NOT NULL")
       assert_equal [[SALE, "CAD"]], run.read("SELECT transaction_id, currency FROM transactions")
     end
   end

@@ -1,4 +1,4 @@
-name: Verify event consumers
+name: Verify Keystone
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       BUNDLE_FROZEN: "true"
       BUNDLE_WITH: postgres

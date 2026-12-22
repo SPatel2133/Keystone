@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keystone: crash it, and the total stays right</title>
+  <meta name="description" content="Kill a Shopify payments ledger at the worst moment, restart it, and check the total. Recorded from real runs.">
+  <meta property="og:title" content="Keystone: crash it, and the total stays right">
+  <meta property="og:description" content="Kill a Shopify payments ledger at the worst moment, restart it, and check the total.">
+  <meta name="color-scheme" content="light dark">
+  <style>
+    :root {
+      --page: #eef1ef; --card: #ffffff; --ink: #14211c; --muted: #53625c; --line: #d3dbd7;
+      --good: #0b6b46; --good-soft: #e2f1e9; --bad: #b3261e; --bad-soft: #fbe9e7; --wait: #7a5600; --wait-soft: #fbf1d8;
+      --display: #0f1f19; --display-ink: #b9f5d2; --display-bad: #ffb4ab;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #0e1412; --card: #17201c; --ink: #e6eeea; --muted: #9db0a7; --line: #2c3a34;
+        --good: #6fd6a4; --good-soft: #143326; --bad: #ff8a80; --bad-soft: #3b1a18; --wait: #f0c66a; --wait-soft: #352a10;
+        --display: #050a08; --display-ink: #a6f0c6; --display-bad: #ffb4ab;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--page); color: var(--ink); font: 17px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .wrap { width: min(980px, 100% - 36px); margin-inline: auto; }
+    header { padding: 22px 0 6px; display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
+    .brand { font-weight: 750; letter-spacing: -.01em; }
+    a { color: inherit; text-underline-offset: 3px; }
+    a:hover { text-decoration-thickness: 2px; }
+    h1 { margin: 34px 0 10px; font-size: clamp(2rem, 6vw, 3.35rem); line-height: 1.04; letter-spacing: -.035em; text-wrap: balance; }
+    h2 { margin: 0 0 6px; font-size: clamp(1.25rem, 3vw, 1.6rem); line-height: 1.2; letter-spacing: -.02em; }
+    p { margin: 0 0 12px; }
+    .lead { font-size: 1.12rem; max-width: 60ch; }
+    .muted { color: var(--muted); }
+    section { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: clamp(18px, 3.4vw, 32px); margin: 26px 0; }
+    fieldset { border: 0; margin: 18px 0 0; padding: 0; }
+    legend { padding: 0; font-weight: 650; margin-bottom: 10px; }
+    .moments { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .moments label { display: grid; gap: 2px; padding: 13px 15px; border: 1.5px solid var(--line); border-radius: 12px; cursor: pointer; }
+    .moments label:has(:checked) { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+    .moments label:has(:focus-visible) { outline: 3px solid var(--good); outline-offset: 2px; }
+    .moments input { position: absolute; opacity: 0; pointer-events: none; }
+    .moments b { font-weight: 650; line-height: 1.3; }
+    .moments span { font-size: .88rem; color: var(--muted); line-height: 1.4; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 18px 0; }
+    button { font: inherit; font-weight: 650; min-height: 48px; padding: 10px 22px; border-radius: 12px; border: 1.5px solid var(--ink); background: transparent; color: var(--ink); cursor: pointer; }
+    button.kill { background: var(--bad); border-color: var(--bad); color: #fff; }
+    button.fix { background: var(--good); border-color: var(--good); color: #fff; }
+    @media (prefers-color-scheme: dark) { button.kill, button.fix { color: #0b1210; } }
+    button:disabled { opacity: .38; cursor: default; }
+    button:focus-visible, input[type=range]:focus-visible, a:focus-visible { outline: 3px solid var(--good); outline-offset: 3px; }
+    .state { display: grid; grid-template-columns: 1fr 1fr minmax(210px, .9fr); gap: 14px; }
+    .box { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-height: 148px; }
+    .box h3 { margin: 0 0 8px; font-size: .92rem; font-weight: 650; color: var(--muted); }
+    ul.rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+    .rows li { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .amount { font-variant-numeric: tabular-nums; font-weight: 650; }
+    .chip { font-size: .8rem; font-weight: 650; padding: 2px 10px; border-radius: 99px; background: var(--good-soft); color: var(--good); white-space: nowrap; }
+    .chip.waiting { background: var(--wait-soft); color: var(--wait); }
+    .new { animation: arrive .5s ease-out; }
+    @keyframes arrive { from { background: var(--good-soft); transform: translateY(-5px); } }
+    .total { background: var(--display); color: var(--display-ink); border-color: transparent; display: grid; align-content: space-between; }
+    .total h3 { color: inherit; opacity: .8; }
+    .total output { display: block; font: 700 clamp(2.1rem, 5.4vw, 2.9rem)/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: -.04em; }
+    .total small { display: block; margin-top: 8px; font-size: .86rem; min-height: 1.4em; }
+    .total.wrong { color: var(--display-bad); }
+    .story { margin: 16px 0 0; padding: 14px 18px; border-radius: 12px; background: var(--page); min-height: 5.4em; }
+    .story strong { display: block; }
+    .story.dead { background: var(--bad-soft); }
+    .story.safe { background: var(--good-soft); }
+    .log { position: relative; height: 34px; margin: 22px 0 0; border-radius: 8px; background: var(--page); border: 1px solid var(--line); overflow: hidden; }
+    .log .kept { position: absolute; inset: 0 auto 0 0; background: var(--good-soft); border-right: 3px solid var(--bad); }
+    .log i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--good); opacity: .55; }
+    input[type=range] { width: 100%; margin: 8px 0 0; height: 36px; accent-color: var(--bad); }
+    .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin: 18px 0 0; }
+    .facts div { border-top: 2px solid var(--line); padding-top: 10px; }
+    .facts dt { font-size: .92rem; color: var(--muted); }
+    .facts dd { margin: 2px 0 0; font-size: 1.5rem; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+    dl { margin: 0; }
+    footer { padding: 8px 0 56px; font-size: .95rem; color: var(--muted); max-width: 72ch; }
+    noscript, .failed { display: block; padding: 16px; background: var(--bad-soft); border-radius: 12px; }
+    [hidden] { display: none !important; }
+    @media (max-width: 760px) {
+      .moments, .state, .facts { grid-template-columns: 1fr; }
+      .box { min-height: 0; }
+      .facts { gap: 8px; } .facts div { display: flex; justify-content: space-between; align-items: baseline; }
+      .actions button { flex: 1 1 100%; }
+    }
+    @media (prefers-reduced-motion: reduce) { .new { animation: none; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <span class="brand">Keystone</span>
+      <a href="https://github.com/SPatel2133/Keystone">See the code</a>
+    </header>
+    <main>
+      <h1>Crash it.<br>The total stays right.</h1>
+      <p class="lead">Keystone keeps payment records for Shopify shops. Here, a customer paid $100 and then got $25 back, so the total has to end at $75. Kill the program at a bad moment, restart it, and check.</p>
+      <p class="muted">You are replaying recordings of real runs. Shopify itself is simulated.</p>
+      <noscript>This page needs JavaScript to replay the recordings.</noscript>
+      <div id="failed" class="failed" hidden>The recordings could not be loaded. Try reloading the page.</div>
+
+      <section aria-labelledby="crash-title">
+        <h2 id="crash-title">Kill it halfway through a refund</h2>
+        <p class="muted">Shopify has just sent a notice about the refund.</p>
+        <fieldset>
+          <legend>When should it die?</legend>
+          <div class="moments" id="moments"></div>
+        </fieldset>
+        <div class="actions">
+          <button type="button" class="kill" id="kill">Kill it</button>
+          <button type="button" class="fix" id="restart" disabled>Restart it</button>
+        </div>
+        <div class="state" id="crash-state"></div>
+        <p class="story" id="crash-story" role="status"></p>
+      </section>
+
+      <section aria-labelledby="missed-title">
+        <h2 id="missed-title">Lose the message completely</h2>
+        <p class="muted">Sometimes Shopify's notice never arrives, so Keystone regularly checks its records against Shopify's.</p>
+        <div class="actions">
+          <button type="button" class="kill" id="lose">Lose the refund notice</button>
+          <button type="button" class="fix" id="check" disabled>Check with Shopify</button>
+        </div>
+        <div class="state" id="missed-state"></div>
+        <p class="story" id="missed-story" role="status"></p>
+      </section>
+
+      <section aria-labelledby="power-title">
+        <h2 id="power-title">Cut the power anywhere</h2>
+        <p id="power-intro" class="muted"></p>
+        <div class="log" id="log" aria-hidden="true"><span class="kept" id="kept"></span></div>
+        <label for="cut" class="muted">Drag to choose where the power dies</label>
+        <input type="range" id="cut" min="0" value="0" step="1">
+        <div class="actions"><button type="button" id="random">Pick a random moment</button></div>
+        <dl class="facts">
+          <div><dt>Notices it had confirmed</dt><dd id="confirmed"></dd></div>
+          <div><dt>Still there after restarting</dt><dd id="found"></dd></div>
+          <div><dt>Total after restarting</dt><dd id="power-total"></dd></div>
+        </dl>
+        <p class="story safe" id="power-story" role="status"></p>
+      </section>
+    </main>
+    <footer>
+      <p id="about"></p>
+      <p><a href="https://github.com/SPatel2133/Keystone">Code</a> · <a href="https://github.com/SPatel2133/Keystone/blob/main/docs/architecture.md">How it works</a> · <a href="https://github.com/SPatel2133/Keystone/blob/main/VERIFICATION.md">How it was tested and measured</a></p>
+    </footer>
+  </div>
+  <script>
+    const MOMENTS = {
+      before_reply: {
+        name: "Before it answers Shopify", hint: "The notice is saved, but Shopify hears nothing back.",
+        story: {
+          start: ["Ready.", "The $100 sale is recorded. The refund notice is about to arrive."],
+          killed: ["Killed before it could answer.", "The notice was already saved. Shopify doesn't know that, because it never got a reply."],
+          resent: ["Restarted. Shopify sends the notice again.", "Keystone recognises it and doesn't save it twice."],
+          recovered: ["The refund is counted once.", "Two copies of the notice arrived, and the total is still right."]
+        }
+      },
+      before_commit: {
+        name: "Before it saves the refund", hint: "It has looked the refund up but not written it down.",
+        story: {
+          start: ["Ready.", "The $100 sale is recorded. The refund notice is about to arrive."],
+          received: ["The notice is saved.", "Keystone is looking up the refund."],
+          killed: ["Killed before the refund was saved.", "The total still says $100, but the notice is waiting safely in the inbox."],
+          recovered: ["Restarted. It finished the job.", "It found the waiting notice, looked the refund up again and saved it once."]
+        }
+      },
+      after_commit: {
+        name: "Just after it saves the refund", hint: "The risk now is counting the refund twice.",
+        story: {
+          start: ["Ready.", "The $100 sale is recorded. The refund notice is about to arrive."],
+          received: ["The notice is saved.", "Keystone is looking up the refund."],
+          killed: ["Killed just after saving.", "The refund and “this notice is done” were saved in one step, so nothing is half finished."],
+          recovered: ["Restarted. There was nothing left to do.", "It didn't count the refund a second time."]
+        }
+      }
+    };
+    const MISSED = {
+      start: ["Ready.", "The $100 sale is recorded."],
+      missed: ["The refund happened, but nobody told Keystone.", "Its total says $100. Shopify's says $75."],
+      recovered: ["Found and fixed.", "Keystone compared its records with Shopify's and added the missing refund, with no notice at all."]
+    };
+    const NOTICES = { "sale-notice": "Sale notice", "refund-notice": "Refund notice" };
+    const byId = id => document.getElementById(id);
+    const money = amount => (Number(amount) < 0 ? "−" : "") + "$" + Math.abs(Number(amount)).toLocaleString("en-CA", { minimumFractionDigits: 2 });
+    const pause = () => new Promise(done => setTimeout(done, matchMedia("(prefers-reduced-motion: reduce)").matches ? 250 : 1100));
+
+    function row(left, right, isNew) {
+      const item = document.createElement("li");
+      if (isNew) item.className = "new";
+      const name = document.createElement("span");
+      name.textContent = left;
+      item.append(name, right);
+      return item;
+    }
+
+    function box(title, rows, empty) {
+      const node = document.createElement("div");
+      node.className = "box";
+      const heading = document.createElement("h3");
+      heading.textContent = title;
+      const list = document.createElement("ul");
+      list.className = "rows";
+      list.append(...rows);
+      node.append(heading, list);
+      if (!rows.length) { list.remove(); node.append(empty); }
+      return node;
+    }
+
+    function span(className, text) {
+      const node = document.createElement("span");
+      node.className = className;
+      node.textContent = text;
+      return node;
+    }
+
+    // Draws exactly what the ledger held at this step of the recording.
+    function drawState(target, step, before, note, wrong) {
+      const known = new Set((before?.inbox || []).map(entry => entry.id + entry.done));
+      const inbox = step.inbox.map(entry =>
+        row(NOTICES[entry.id], span(entry.done ? "chip" : "chip waiting", entry.done ? "done" : "waiting"), before && !known.has(entry.id + entry.done)));
+      const payments = step.payments.map((payment, index) =>
+        row(payment.kind === "sale" ? "Sale" : "Refund", span("amount", money(payment.kind === "sale" ? payment.amount : -payment.amount)),
+          before && index >= before.payments.length));
+      const total = document.createElement("div");
+      total.className = "box total" + (wrong ? " wrong" : "");
+      const heading = document.createElement("h3");
+      heading.textContent = "Total";
+      const value = document.createElement("div");
+      const output = document.createElement("output");
+      output.textContent = money(step.total);
+      const small = document.createElement("small");
+      small.textContent = note || "";
+      value.append(output, small);
+      total.append(heading, value);
+      target.replaceChildren(box("Inbox", inbox, "Empty"), box("Payments saved", payments, "None yet"), total);
+    }
+
+    function tell(target, [headline, detail], mood) {
+      target.className = "story" + (mood ? " " + mood : "");
+      const strong = document.createElement("strong");
+      strong.textContent = headline;
+      target.replaceChildren(strong, detail);
+    }
+
+    function crashes(recordings) {
+      let run, position, turn = 0;
+      const show = index => {
+        const step = run.steps[index], done = step.label === "recovered";
+        drawState(byId("crash-state"), step, run.steps[position], done ? "Correct: $100 − $25" : "", false);
+        tell(byId("crash-story"), MOMENTS[run.id].story[step.label], step.label === "killed" ? "dead" : done ? "safe" : "");
+        position = index;
+      };
+      const reset = id => {
+        turn += 1;
+        run = recordings.find(recording => recording.id === id);
+        position = undefined;
+        show(0);
+        byId("kill").disabled = false;
+        byId("restart").disabled = true;
+      };
+      const play = async until => {
+        const mine = ++turn;
+        byId("kill").disabled = byId("restart").disabled = true;
+        for (let next = position + 1; next < run.steps.length; next += 1) {
+          show(next);
+          if (run.steps[next].label === until) break;
+          await pause();
+          if (mine !== turn) return;
+        }
+        byId("restart").disabled = until !== "killed";
+        byId("kill").disabled = until === "killed";
+        if (until === "killed") byId("restart").focus({ preventScroll: true });
+      };
+      for (const { id } of recordings) {
+        const label = document.createElement("label");
+        const input = Object.assign(document.createElement("input"), { type: "radio", name: "moment", value: id, checked: id === "before_commit" });
+        input.addEventListener("change", () => reset(id));
+        const name = document.createElement("b");
+        name.textContent = MOMENTS[id].name;
+        const hint = document.createElement("span");
+        hint.textContent = MOMENTS[id].hint;
+        label.append(input, name, hint);
+        byId("moments").append(label);
+      }
+      byId("kill").addEventListener("click", () => {
+        if (run.steps[position].label === "recovered") { position = undefined; show(0); }
+        play("killed");
+      });
+      byId("restart").addEventListener("click", () => play("recovered"));
+      reset("before_commit");
+    }
+
+    function missed(run) {
+      const steps = Object.fromEntries(run.steps.map(step => [step.label, step]));
+      const show = (label, before) => {
+        const wrong = label === "missed";
+        drawState(byId("missed-state"), steps[label], before && steps[before], wrong ? "Wrong: Shopify says $75.00" : label === "recovered" ? "Matches Shopify" : "", wrong);
+        tell(byId("missed-story"), MISSED[label], wrong ? "dead" : label === "recovered" ? "safe" : "");
+        byId("lose").disabled = wrong;
+        byId("check").disabled = !wrong;
+      };
+      byId("lose").addEventListener("click", () => { show("missed"); byId("check").focus({ preventScroll: true }); });
+      byId("check").addEventListener("click", () => { show("recovered", "missed"); byId("lose").focus({ preventScroll: true }); });
+      show("start");
+    }
+
+    function power({ log_bytes: size, states, cuts }) {
+      const slider = byId("cut"), kilobytes = bytes => Math.round(bytes / 1000).toLocaleString("en-CA") + " KB";
+      byId("power-intro").textContent = `While Keystone handled ${states.at(-1).webhooks} notices, everything it wrote to disk was recorded: ${kilobytes(size)}. ` +
+        `The recording was then cut off at ${cuts.length} different points, and the real program was started on what was left each time.`;
+      for (const state of states.slice(1)) {
+        const mark = document.createElement("i");
+        mark.style.left = `${state.flushed / size * 100}%`;
+        byId("log").append(mark);
+      }
+      const show = () => {
+        const [offset, garbage, index] = cuts[slider.value], state = states[index];
+        byId("kept").style.width = `${offset / size * 100}%`;
+        byId("confirmed").textContent = state.webhooks;
+        byId("found").textContent = state.webhooks;
+        byId("power-total").textContent = money(state.total);
+        const where = `Power lost after ${offset.toLocaleString("en-CA")} of ${size.toLocaleString("en-CA")} bytes`;
+        slider.setAttribute("aria-valuetext", where);
+        tell(byId("power-story"), [where + (garbage ? ", with garbage written after it." : "."),
+          state.webhooks ? "Everything it had confirmed was still there, and nothing was half saved." : "Nothing had been confirmed yet, and nothing was half saved."], "safe");
+      };
+      slider.max = cuts.length - 1;
+      slider.value = Math.round(cuts.length * .62);
+      slider.addEventListener("input", show);
+      byId("random").addEventListener("click", () => { slider.value = Math.floor(Math.random() * cuts.length); show(); });
+      show();
+    }
+
+    fetch("data.json").then(response => {
+      if (!response.ok) throw new Error(response.status);
+      return response.json();
+    }).then(data => {
+      crashes(data.crashes);
+      missed(data.missed);
+      power(data.power);
+      const day = new Date(data.meta.recorded_on + "T12:00:00Z").toLocaleDateString("en-CA", { dateStyle: "long" });
+      byId("about").textContent = `Recorded on ${day} by running the real program (Ruby ${data.meta.ruby}, SQLite ${data.meta.sqlite}). ` +
+        "The kills were real: the operating system ended the program without warning. Shopify was simulated, amounts are in Canadian dollars, " +
+        "and the power cuts were simulated by cutting off the recording, not by pulling a plug.";
+    }).catch(() => { byId("failed").hidden = false; });
+  </script>
+</body>
+</html>

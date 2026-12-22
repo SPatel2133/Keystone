@@ -52,7 +52,8 @@ module ShopifyFuzz
       "crashed"
     end
 
-    def op_drain(*) = pg_worker.drain
+    # The shared drain operation, parallel and sometimes limited, uses this.
+    def worker(*) = pg_worker
 
     # Every third worker step runs two workers at once on separate connections,
     # so applies of one order can race inside PostgreSQL.

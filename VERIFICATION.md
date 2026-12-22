@@ -1,4 +1,61 @@
-# Shopify operations verification on Linux
+# Verification log
+
+Every recorded run, newest release first. Each section says what was run, on what, and what
+it does not show.
+
+## Scale and recovery, measured
+
+Apple M5 (16 GiB), Ruby 3.4.13, SQLite 3.54.1, PostgreSQL 16.16 on the same Mac, with the
+drive flush on. Shopify is the local fake. "Before" is `aba61aa`, measured the same night with
+the same scripts, taking turns with the new version. The table with every number is in
+[docs/benchmarks.md](docs/benchmarks.md).
+
+- **Webhooks while two workers clear a backlog.** `shopify_ingest.rb 4000 32 2 12000 16`, three
+  runs each: 400–453/s before and 1,609–1,635/s after. Before, 224–288 requests per run got a
+  retryable 503. After, none did. The workers themselves also finished more: 700–720 orders/s
+  before, 1,107–1,148/s after.
+- **Webhooks with no workers** did not change: 2,501–2,583/s before, 2,522–2,590/s after.
+- **Reconciling 200 orders** at 50 ms per reply, two runs each: 14.6–14.8 s before, 1.99 s with 8
+  parallel fetches and 1.34–1.36 s with 16.
+- **PostgreSQL**, one worker with 16 fetches: 16.5–16.8 orders/s before, 219–224/s after. A healthy
+  shop waited 104 s for another shop's outage before (one run) and 0.42–0.43 s after (two runs).
+- **100 connections that send nothing.** One webhook then took 29.7 s before and 4.5 s after, one
+  run each. Shopify gives up after 5 s.
+- **Requests to Shopify** over a simulated 30 ms round trip: 111 ms each before, 38 ms after,
+  because the connection is kept.
+- **SIGKILL under load.** `shopify_kill.rb 30 32 7` confirmed 21,257 of 22,217 webhooks before the
+  kills. None was lost and none was stored twice. 472 had been stored without a confirmation.
+- **Simulated power cuts.** 2,628 cuts, all recovered.
+- **Tests.** `bin/shopify-check` with PostgreSQL passed 324 runs / 5,784 assertions with no skips in
+  about a minute, and `bin/check` passed 29 / 483. `bin/shopify-fuzz` with seed 20261222 passed 12 × 200 steps,
+  3 × 60 with `--processes` and 3 × 120 with `--postgres`.
+- **What this does not show.** One Mac, a simulated Shopify and simulated power cuts. No network
+  file system, no PostgreSQL on another machine, and no production traffic.
+
+### Found by attacking the finished code
+
+After the changes were combined, a review tried to break them. It found these, all fixed, each with
+a test that fails without the fix:
+
+- **A restore over a missing ledger replayed its old log.** With the ledger file gone and its
+  `-wal` still there, SQLite applied that log to the restored backup and corrupted it. Leftover
+  logs are now set aside.
+- **A restore during a single-step fetch could complete a refund nobody had read.** The worker
+  closed the ledger while it waited for Shopify, so the restore was allowed, and new deliveries
+  reused the ids it had claimed. The ledger now stays open from claim to result.
+- **One slow moment took a process out of the writer queue for good** while other writers stayed
+  busy. In a test with three heavy writers, 56 of its next 100 webhooks got a 503. It now lines up
+  again after a second.
+- **One order that Shopify could only answer with an internal error stopped a shop's
+  reconciliation.** Such an order now goes to the workers.
+- **A delivery that arrived during a slow fetch waited for it,** with three of four slots free.
+- **`/healthz` turned green** when one shop's ledger worked, while another's still failed.
+- **A backup from an older version was refused.** It is now upgraded as a copy.
+
+Two older gaps were closed as well: a full disk used up a delivery's attempts, and three guards had
+no test that failed without them.
+
+## Operations release, on Linux
 
 Branch `devin/1795078530-shopify-operations`, based on `66ab683`. The machine was Linux x86_64 (8 vCPU Intel Xeon, kernel 6.8, 32 GiB) running Ruby 3.4.13, Bundler 4.1.0, SQLite 3.54.1 and the sqlite3 2.10.2 gem. Every database was disposable. The Shopify Admin API was the local synthetic GraphQL server, and no credentials or merchant data were used.
 
@@ -215,7 +272,7 @@ After the fixes, the same run had 0 failures in 27 s.
 
 ## Fresh-clone run of the hardening branch
 
-`~/sprint/final.sh` was run against a fresh clone of `devin/1795087967-shopify-hardening` (3f5bb2d) in a path that contains a space. It ran `bin/check`, `bin/shopify-check` (with the PostgreSQL tests skipped, since no URL was set), repeated race tests, `bin/setup`, every demo (including the new ops-demo step 9), the whiteboard, both benchmark modes, both evidence commands, and the drain and ingest benchmarks. Afterwards the caller's ledger SHA was unchanged, and the script exited with `FINAL_EXIT=0`.
+A script was run against a fresh clone of `devin/1795087967-shopify-hardening` (3f5bb2d) in a path that contains a space. It ran `bin/check`, `bin/shopify-check` (with the PostgreSQL tests skipped, since no URL was set), repeated race tests, `bin/setup`, every demo (including the new ops-demo step 9), the whiteboard, both benchmark modes, both evidence commands, and the drain and ingest benchmarks. Afterwards the caller's ledger SHA was unchanged, and the script exited with `FINAL_EXIT=0`.
 
 The first attempt failed in `bin/shopify-demo --evidence`, with `Errno::EISDIR` on the new `test/support/shopify_fuzz/` directory. The evidence digest now covers nested source files and skips directories, and CI now runs that command too.
 
@@ -313,7 +370,7 @@ shasum -a 256 -c "$scratch/caller.sha"
 - Five focused contention runs passed (1 test / 8 assertions each). Every reservation forced five real busy receipts with no partial write. Default randomized seeds passed 1 / 129; seeds 1–10 passed 1 / 430. Maintenance passed 4 / 38. These focused counts repeat coverage included in the integrated suites.
 - `bin/demo`, `bin/inventory-demo`, `bin/shopify-demo`, `test/whiteboard`, both evidence commands, and both benchmark modes passed. A real scratch caller ledger seeded with `1:+99` had the same SHA-256 before and after. The demo and benchmark commands also completed from a caller directory with spaces in the checkout path.
 - **Harness defect during development.** `bin/check -n /concurrent_delivery/` initially produced EACCES instead of a receipt when the executable path contained a space. Passing an explicit executable/argv pair to Open3 fixed invocation. The five repeated checks above passed.
-- **Deliberate transaction failure.** `test/whiteboard` creates its own broken project copy. Its rollback assertion expected rows 1 and 3 but observed 1, 2 and 3 with checkpoint `(1,"5")`. Replay returned duplicate with balance 5. The intact executable passed the identical assertion; replay was accepted with balance 6. [Interview walkthrough](docs/interview.md)
+- **Deliberate transaction failure.** `test/whiteboard` creates its own broken project copy. Its rollback assertion expected rows 1 and 3 but observed 1, 2 and 3 with checkpoint `(1,"5")`. Replay returned duplicate with balance 5. The intact executable passed the identical assertion; replay was accepted with balance 6. [Design decisions](docs/decisions.md)
 - **Deliberate history loss.** `bin/check -n /pruning_an_applied_row/` deletes applied identity `1:+10` only in a scratch fixture. Submitting `1:-99` then returns accepted and retains the stale balance 10. The maintenance implementation retains every row; matching and conflicting retries survived VACUUM unchanged.
 - **Ranked follow-up checks.** (1) False acknowledgment after simultaneous replay: after losing the receipt for `2:-1`, race two matching senders against `2:-9`. Five independent trials returned two duplicates and one conflict, and separate SQLite reads retained balance 6. (2) Integer overflow on gap closure: with 1 and 3 both at INT64_MAX, deliver `2:+1` at both seams. Final balance was exactly 18,446,744,073,709,551,615. (3) Measurement and setup: the public CLI benchmark includes interpreter startup, full duplicate replay preserves 100,000 identities, and installation from an empty bundle succeeded. These probes found no additional production defect.
 - The local gem was built from an explicit four-file allowlist, installed in an empty GEM_HOME with the locked sqlite3 gem, and invoked from an unrelated directory. Actual receipts were accepted/accepted/accepted/duplicate/conflict with a final balance of 6. The gem was not published. PostgreSQL implementation and backend equivalence checks are unrun.
@@ -332,10 +389,6 @@ mkdir "$scratch/gem-caller"
 cd "$scratch/gem-caller"
 printf '%s\n' '{"op":"deliver","seq":1,"delta":5}' | "$GEM_HOME/bin/sequence-ledger"
 ```
-
-## Repository metadata draft
-
-The public repository description observed during this run was “A crash-safe local event consumer in Ruby and SQLite.” Its default branch was `main` and its topic list was empty. Proposed description: “Ruby and SQLite event consumers for crash-safe inventory updates and Shopify order and refund reconciliation.” Proposed topics: `ruby`, `sqlite`, `shopify`, `idempotency`, `webhooks`, `fault-tolerance`. This run did not publish commits, open a PR, or change public metadata.
 
 # Historical verification on Ruby 2.6
 

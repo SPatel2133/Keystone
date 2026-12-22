@@ -4,4 +4,9 @@ require_relative "../../lib/shopify_ledger/webhook"
 
 abort "expected SHOPIFY_TEST_CRASH=after_commit_before_ack" unless ENV["SHOPIFY_TEST_CRASH"] == "after_commit_before_ack"
 
-ShopifyLedger::Webhook.run(after_commit: -> { Process.kill("KILL", Process.pid) })
+# A signal sent to oneself can take a moment on macOS; sleep so nothing after it runs.
+kill_self = lambda do
+  Process.kill("KILL", Process.pid)
+  sleep
+end
+ShopifyLedger::Webhook.run(after_commit: kill_self)

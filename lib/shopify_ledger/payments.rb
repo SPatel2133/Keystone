@@ -175,7 +175,13 @@ module ShopifyLedger
         WHERE shop = ? AND status NOT IN (#{FINAL_STATUSES.map { |status| "'#{status}'" }.join(", ")})#{scope}
       SQL
       sides = Hash.new { |hash, key| hash[key] = [BigDecimal("0"), BigDecimal("0")] }
-      db.execute("SELECT order_id, currency, kind, amount FROM transactions WHERE shop = ?#{scope}", arguments) do |order, currency, kind, amount|
+      # Amounts are never negative, so only an order with a refund can have
+      # refunded more than it collected. Loading the others would make memory and
+      # time grow with every order ever paid.
+      db.execute(<<~SQL, [shop, *arguments]) do |order, currency, kind, amount|
+        SELECT order_id, currency, kind, amount FROM transactions
+        WHERE order_id IN (SELECT order_id FROM transactions WHERE shop = ? AND kind = 'REFUND') AND shop = ?#{scope}
+      SQL
         sides[[order, currency]][kind == "REFUND" ? 1 : 0] += BigDecimal(amount)
       end
       refunds = sides.select { |_key, (collected, refunded)| refunded > collected }.sort.map do |(order, currency), (collected, refunded)|

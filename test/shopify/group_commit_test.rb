@@ -67,6 +67,13 @@ class GroupCommitTest < Minitest::Test
     assert_equal 21, stored.size
   end
 
+  def test_the_size_of_each_stored_group_is_reported
+    sizes = []
+    @inbox = ShopifyLedger::Inbox.new(@storage, on_group: ->(size) { sizes << size })
+    grouped(*Array.new(20) { |index| -> { receive("d#{index}") } })
+    assert_equal [1, 20], sizes
+  end
+
   def test_duplicate_in_one_group_is_stored_and_notified_once
     notified = Queue.new
     results = grouped(*Array.new(5) { -> { receive("same", after_commit: -> { notified << 1 }) } })

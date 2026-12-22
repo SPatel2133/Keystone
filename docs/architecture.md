@@ -5,14 +5,19 @@
 ```mermaid
 flowchart LR
   S[Shopify webhook] -->|HMAC verified before parsing| W[bin/shopify-webhook]
-  W -->|"INSERT inbox ON CONFLICT (shop, webhook_id) DO NOTHING; commit, then 200"| I[(inbox)]
-  I -->|"claim, shops in turn: PID lease (SQLite); by age: FOR UPDATE SKIP LOCKED lease (PostgreSQL)"| K[worker]
+  W -->|"webhooks that arrive together share one flushed commit, then 200"| I[(inbox)]
+  I -->|"claim, shops in turn: process ID (SQLite) or lease with SKIP LOCKED (PostgreSQL)"| K[worker]
   K -->|"order transactions, outside any write transaction"| A[Admin GraphQL 2026-10]
   K -->|"one transaction: lock same-order rows up to the fence in id order, then payment_events + transactions + inbox completion"| L[(ledger)]
-  R[bin/reconcile] -->|"fixed UPDATED_AT window, page cursor saved per page"| A
-  R -->|"same Payments.apply"| L
+  R[bin/reconcile] -->|"fixed UPDATED_AT window, a page's orders fetched in parallel"| A
+  R -->|"same Payments.apply, one transaction per page with its cursor"| L
   L --> O[status / audit / summary / Prometheus]
 ```
+
+`ParallelWorker` decides which delivery comes next and how many fetches run at once,
+for both databases. `Worker` and `Postgres::Worker` supply the queries. Only one
+thread per process touches the database. On SQLite, `Storage::Turnstile` lines up
+writers from every process.
 
 A route in the config picks each shop's database (`database_for(shop)`).
 `bin/shopify-move-shop` moves a shop in three steps: copy and verify, switch the
