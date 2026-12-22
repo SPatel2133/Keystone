@@ -6,6 +6,15 @@ A crash-safe Shopify payments ledger in Ruby, with SQLite and PostgreSQL backend
 
 ![Keystone ops demo](docs/demo.gif)
 
+**Measured** on an Apple M5 ([conditions and limits](VERIFICATION.md#five-changes-measured)):
+
+- **About 2,500 webhooks/s** acknowledged, each flushed to disk first, with 32 concurrent senders and no workers running.
+- **30 SIGKILLs under that load:** 20,496 webhooks acknowledged, none lost, none stored twice.
+- **About 200 orders/s** from one worker process, against a simulated API that takes 50 ms to answer.
+- **Under half a second instead of 108 s** for a healthy shop to finish while another shop's API is down.
+- **2,628 simulated power cuts** at different points in the log, each recovering every acknowledged webhook.
+- Exact totals on [11 real Shopify development-store orders](#verified-against-a-real-shopify-store).
+
 The sequence-based consumer keeps a running balance correct when events arrive out of order, arrive twice, or commit just before the sender loses its acknowledgment.
 
 [![Verify Keystone](https://github.com/SPatel2133/keystone/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/SPatel2133/keystone/actions/workflows/verify.yml?query=branch%3Amain)
@@ -119,18 +128,27 @@ From another terminal with the same configuration:
 ```sh
 bin/shopify-worker --once
 bin/shopify-worker --drain            # until idle; add --limit N to cap outcomes
-bin/shopify-worker --watch            # drain, poll every second; SIGTERM stops after the current delivery
+bin/shopify-worker --watch            # drain, poll every second; SIGTERM finishes running fetches, then stops
 bin/shopify-summary example.myshopify.com
 bin/reconcile example.myshopify.com
 ```
 
 `--once` processes one eligible delivery. It reports `processed`, `idle`,
 `retry` or `parked`. A retry exits nonzero and defers the delivery for 2, 4, 8,
-16, 32, then at most 60 seconds per attempt. The worker selects the oldest
-eligible delivery and can process other orders while a failure backs off.
+16, 32, then at most 60 seconds per attempt. Shops take turns, starting with the
+one that has the oldest eligible delivery, and each turn takes that shop's
+oldest. The worker can process other orders while a failure backs off.
 `--drain` repeats until no delivery is eligible and prints counts such as
 `{"processed":12,"retry":1,"parked":0,"status":"idle"}`. It exits 1 if any
 delivery was deferred or parked, or if storage failed.
+
+Set `"worker_concurrency"` (1 to 64, default 1) to let one `--drain` or
+`--watch` process fetch that many orders at the same time. One thread does all
+the database work: each transaction records every fetch that has finished and
+claims the next deliveries. A payment that cannot be recorded rolls back only
+its own delivery. One shop can hold at most `"worker_shop_concurrency"` slots
+(half by default). A shop whose last fetch timed out, was throttled or returned
+a 5xx keeps one slot until a fetch succeeds.
 
 Several workers can drain one database at once. Each worker claims a delivery
 in a short write transaction before fetching it, so concurrent workers never
@@ -187,7 +205,7 @@ bin/shopify-audit example.myshopify.com --order gid://shopify/Order/101
 - `--prometheus` prints the same counts and ages in Prometheus text format: health, deliveries by state, oldest pending age, checkpoint age, open runs and transactions by source. The exit status is the same as for JSON. Money totals are left out on purpose: metric samples are floats, and totals must stay exact.
 - `bin/reconcile --all` reconciles each configured shop in turn and prints one result per shop. A shop that fails is reported, does not stop the others, and makes the command exit 1. Its run stays resumable.
 - `bin/shopify-backup DEST` copies the live database with SQLite's online backup API while webhooks and workers keep writing. The copy is one committed snapshot, so every processed delivery has its payments. It passes `PRAGMA integrity_check` and the current schema check before it is renamed into place. The command refuses to overwrite an existing file and never leaves a partial copy. It prints the copy's delivery, transaction and per-shop totals so they can be compared with the live database.
-- `bin/shopify-maintain` checks the schema and runs VACUUM in SQLite exclusive locking mode, so no webhook or worker writes between the check and the rebuild. It compares per-shop totals before and after the VACUUM. If any writer holds the database, it exits 1 with "busy" instead of waiting, and webhooks then get retryable 503s. Run it while nothing is writing.
+- `bin/shopify-maintain` checks the schema and runs VACUUM in SQLite exclusive locking mode, so no webhook or worker writes between the check and the rebuild. It compares per-shop totals before and after the VACUUM. **Stop the webhook server and workers first.** They keep the file open, so while one is running it exits 1 with "busy". Shopify retries the webhooks it could not deliver.
 - After `max_attempts` failed attempts (1 to 1000, default 12) a delivery is
   **parked**. The worker never selects it again, so a poison order cannot use
   up worker time, and other orders keep flowing. `bin/shopify-deliveries list`
@@ -352,7 +370,8 @@ process and 3 runs × 60 steps with processes.
 - Reconciliation reads a fixed window of changed orders using `UPDATED_AT`. It saves the start of the first seven-day window before fetching page one. A retry keeps that starting point even if the first scan failed days ago. After a successful run, later scans start five minutes before the completed checkpoint. Failed scans can leave imported orders durable while preserving the checkpoint for replay. Recovery covers the chosen window and the shop's authorized order history.
 - Each window is a durable `reconciliation_runs` row. After every fully applied page, the run stores the next page cursor. A failed or killed run resumes at the first page it had not applied, then a fresh window runs up to now. Resuming is safe because the window's upper bound is fixed. An order updated after the failure leaves this window and falls inside the next one, which starts five minutes before this window's end. If a saved cursor fails on its first reuse (for example, because it expired), the next attempt rescans the window from page one. Repeated pages are idempotent because payments are identified by transaction ID. Only one unfinished run per shop can exist.
 - The schema is versioned. Each command compares the database's table definitions with every known version and applies only the later migrations, all in one SQLite transaction. SQLite DDL is transactional, so a failed upgrade leaves the previous version intact and a later command can retry it. Commands verify the application tables before reporting merchant totals. An unrecognized database produces an error and is not modified.
-- The demo proves recovery from process death on one host. Verification uses synthetic Shopify responses and a single SQLite database. A live Shopify installation, power loss, and multi-host operation are outside the verified scope.
+- The ledger file uses SQLite write-ahead logging, flushed on every commit (`synchronous = FULL`, plus `fullfsync` on macOS). It has `-wal` and `-shm` files beside it while in use, so copy it with `bin/shopify-backup`, not `cp`. To restore a backup, stop every process, delete those two files, then put the backup in place. Write-ahead logging needs a local disk, not a network share.
+- The demo proves recovery from process death on one host. `test/shopify/power_loss_test.rb` simulates power loss by cutting the log at every frame boundary and inside every frame. It assumes the disk honours flushes, and no real power cut was tested. Multi-host operation is outside the verified scope.
 
 [Shopify webhook verification](https://shopify.dev/docs/apps/build/webhooks/verify-deliveries) ·
 [Order transaction schema](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/OrderTransaction) ·
@@ -404,7 +423,9 @@ Doctor supports the original ledger's rollback journal. It reports a missing led
 
 `ruby benchmark/shopify_ingest.rb` measures webhook acknowledgments under concurrent senders and drain workers ([results](VERIFICATION.md#webhook-ingest-under-contention)).
 
-`ruby benchmark/shopify_operations.rb` times Shopify worker selection and `bin/shopify-status` against 50,000 parked and 50,000 processed deliveries ([results](VERIFICATION.md#measured-boundary-parked-history)).
+Webhooks that arrive together share one fully flushed commit, and write-ahead logging makes that commit cheaper. With 32 concurrent senders and no drain workers, the two raised intake from about 72 to 2,500 acknowledgments per second on an Apple M5 at the same durability setting ([results and limits](VERIFICATION.md#five-changes-measured)). `ruby benchmark/shopify_isolation.rb` measures how long a healthy shop waits during another shop's outage. `ruby benchmark/shopify_kill.rb` kills the server under that load and checks that no acknowledged delivery is lost.
+
+`ruby benchmark/shopify_operations.rb` times claiming a delivery and `bin/shopify-status` against 50,000 parked and 50,000 processed deliveries, and claiming with up to 5,000 shops waiting ([results](VERIFICATION.md#measured-boundary-parked-history)).
 
 Run `bin/benchmark --full` for the 100,000-event workload, or `bin/benchmark --smoke` to check the same paths quickly. This single-writer sample used an Apple M5 with 16 GiB, Ruby 3.4.13 and SQLite 3.54.1. On Linux (Ubuntu x86_64), `bin/benchmark --full` ran ordered inserts at 917 ack/s (p50 0.96 ms, p95 1.59 ms) and identical retries at 6,516/s ([results](VERIFICATION.md#final-integrated-run)).
 

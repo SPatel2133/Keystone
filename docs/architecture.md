@@ -6,7 +6,7 @@
 flowchart LR
   S[Shopify webhook] -->|HMAC verified before parsing| W[bin/shopify-webhook]
   W -->|"INSERT inbox ON CONFLICT (shop, webhook_id) DO NOTHING; commit, then 200"| I[(inbox)]
-  I -->|"claim: PID lease (SQLite) or FOR UPDATE SKIP LOCKED lease (PostgreSQL)"| K[worker]
+  I -->|"claim, shops in turn: PID lease (SQLite); by age: FOR UPDATE SKIP LOCKED lease (PostgreSQL)"| K[worker]
   K -->|"order transactions, outside any write transaction"| A[Admin GraphQL 2026-10]
   K -->|"one transaction: lock same-order rows up to the fence in id order, then payment_events + transactions + inbox completion"| L[(ledger)]
   R[bin/reconcile] -->|"fixed UPDATED_AT window, page cursor saved per page"| A
@@ -38,6 +38,8 @@ route, then clean up.
 | Reconciliation checkpoints never move backwards | `resumable_reconciliation_test`, `ledger_test`, `operations_race_test` | fuzzer, after every step |
 | A stored status never contradicts Shopify's | `payment_domain_test` | fuzzer, after every step |
 | A moved shop leaves no rows outside its routed database | `shop_routing_test` | fuzzer settle phase (`move_shop`) |
+| One shop's outage does not hold up another | `concurrent_worker_test` | — |
+| Losing power keeps every acknowledged delivery | `power_loss_test` | log cut at every frame |
 
 The fuzzer runs the same operation lists against SQLite (`bin/shopify-fuzz`)
 and PostgreSQL (`--postgres`). `--processes` adds real concurrent workers and

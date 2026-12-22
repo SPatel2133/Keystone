@@ -36,6 +36,7 @@ module ShopifyLedger
         )
       SQL
       "CREATE INDEX IF NOT EXISTS inbox_eligible ON inbox (id) WHERE processed = 0 AND parked_at IS NULL",
+      "CREATE INDEX IF NOT EXISTS inbox_by_shop_order ON inbox (shop, order_id)",
       "ALTER TABLE inbox ADD COLUMN IF NOT EXISTS last_attempt_at BIGINT",
       "ALTER TABLE inbox ADD COLUMN IF NOT EXISTS requeues INTEGER NOT NULL DEFAULT 0",
       <<~SQL,

@@ -71,6 +71,8 @@ module ShopifyLedger
     def self.attached(path, other)
       Storage.new(path).connect do |db|
         db.execute("ATTACH DATABASE ? AS other", [other])
+        # Attached files do not inherit this; the copy must be on disk before the route changes.
+        db.execute("PRAGMA other.synchronous = FULL")
         return yield db
       end
     end
