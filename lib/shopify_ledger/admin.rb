@@ -1,6 +1,7 @@
 require "json"
 require "net/http"
 require "openssl"
+require "timeout"
 require "uri"
 require "zlib"
 require_relative "config"
@@ -61,13 +62,18 @@ module ShopifyLedger
     MAX_DELAY = 2.0
     OPEN_TIMEOUT = 5
     WRITE_TIMEOUT = 5
+    # Far above a long order's transaction list, and checked after decompression.
+    MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+    class ResponseTooLarge < StandardError; end
+    private_constant :ResponseTooLarge
 
     def self.delay(attempt, retry_after = nil)
       requested = retry_after || BASE_DELAY * (2**(attempt - 1))
       requested.clamp(0, MAX_DELAY)
     end
 
-    def initialize(config, shop, sleeper: ->(seconds) { sleep(seconds) })
+    def initialize(config, shop, sleeper: ->(seconds) { sleep(seconds) }, max_response_bytes: MAX_RESPONSE_BYTES)
       settings = config.api(shop)
       @shop = shop
       @endpoint = URI(settings.fetch("endpoint").to_s)
@@ -75,6 +81,7 @@ module ShopifyLedger
       @attempts = config.api_attempts
       @read_timeout = config.api_read_timeout
       @sleeper = sleeper
+      @max_response_bytes = max_response_bytes
     end
 
     def order_transactions(order_id)
@@ -155,7 +162,7 @@ module ShopifyLedger
       post["Content-Type"] = "application/json"
       post["X-Shopify-Access-Token"] = @token
       post.body = JSON.generate(query: query, operationName: operation, variables: variables)
-      response = http.request(post)
+      response, raw = receive(http, post)
 
       unless response.is_a?(Net::HTTPSuccess)
         message = "Admin API returned HTTP #{response.code}"
@@ -170,7 +177,7 @@ module ShopifyLedger
         raise Error, "Admin API did not serve the pinned version"
       end
 
-      body = StrictJSON.parse(response.body.to_s)
+      body = StrictJSON.parse(raw)
       if body.is_a?(Hash) && body["errors"].is_a?(Array) &&
          body["errors"].any? { |e| e.is_a?(Hash) && e.dig("extensions", "code") == "THROTTLED" }
         raise Transient.new("Admin API throttled the query", bucket_wait(body))
@@ -188,9 +195,30 @@ module ShopifyLedger
       body.fetch("data")
     rescue JSON::ParserError
       raise Error, "Admin API returned invalid JSON"
+    rescue ResponseTooLarge
+      raise Transient, "Admin API response exceeded #{@max_response_bytes} bytes"
     rescue IOError, SocketError, SystemCallError, Net::ProtocolError, Net::HTTPBadResponse,
            Net::HTTPHeaderSyntaxError, Timeout::Error, OpenSSL::SSL::SSLError, Zlib::Error => error
       raise Transient, "Admin API request failed (#{error.class})"
+    end
+
+    # The socket timeouts limit each read, so a reply dripped a byte at a time
+    # would never end. The whole request gets their sum, which is what a
+    # worker's claim on a delivery assumes one request can take.
+    def receive(http, post)
+      raw = String.new(encoding: Encoding::BINARY)
+      response = Timeout.timeout(OPEN_TIMEOUT + WRITE_TIMEOUT + @read_timeout) do
+        http.start do
+          http.request(post) do |reply|
+            reply.read_body do |chunk|
+              raise ResponseTooLarge if raw.bytesize + chunk.bytesize > @max_response_bytes
+
+              raw << chunk
+            end
+          end
+        end
+      end
+      [response, raw]
     end
 
     # Shopify meters GraphQL by query cost from a leaky bucket and reports it in
