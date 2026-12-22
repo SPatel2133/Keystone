@@ -40,6 +40,11 @@ module ShopifyLedger
       entry.inserted
     end
 
+    def close
+      @db&.close
+      @db = nil
+    end
+
     private
 
     # Waits until the entry is finished (false) or this thread should commit.

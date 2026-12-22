@@ -24,6 +24,8 @@ module ShopifyLedger
     Outcome = Struct.new(:status, :delivery, :recorded, :coalesced, :error)
 
     COLUMNS = "id, shop, order_id, attempts, requeues, webhook_id".freeze
+    # How often a drain with a free slot looks for new deliveries, in seconds.
+    POLL = 1
 
     def self.delay(attempts)
       [2**([attempts, 5].min + 1), 60].min
@@ -48,6 +50,9 @@ module ShopifyLedger
     rescue *storage_errors => error
       storage_error(error)
       "retry"
+    ensure
+      close_step
+      @in_flight.clear
     end
 
     # Processes eligible deliveries until none remain, `limit` outcomes are
@@ -71,6 +76,7 @@ module ShopifyLedger
     def storage_error(error) = Log.event("worker_storage_error", error: "#{error.class}: #{error.message}")
 
     def open_step = nil
+    def close_step = nil
     def open_session = nil
     def close_session = nil
     # True once storage has failed too often for a drain to carry on.
@@ -129,13 +135,17 @@ module ShopifyLedger
           return limit && counts.values.sum >= limit ? "limit" : "idle"
         end
 
-        finished = [answers.pop]
+        finished = [wait_for(answers, looking: !stopping && @in_flight.size < @config.worker_concurrency)].compact
         finished << answers.pop until answers.empty?
       end
     ensure
       # Fetches only read from Shopify, so abandoning one is safe.
       threads&.each(&:kill)
     end
+
+    # With a slot free, a delivery that arrives now is picked up soon, not when
+    # the slowest fetch returns.
+    def wait_for(answers, looking:) = looking ? answers.pop(timeout: POLL) : answers.pop
 
     def step(before_commit, after_commit)
       loop do

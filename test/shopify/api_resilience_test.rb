@@ -21,6 +21,7 @@ class ShopifyApiResilienceTest < Minitest::Test
     [
       [429, { errors: [{ message: "Throttled" }] }],
       [200, { errors: [{ message: "Throttled", extensions: { code: "THROTTLED" } }] }],
+      [200, { data: { order: nil }, errors: [{ message: "Internal error", extensions: { code: "INTERNAL_SERVER_ERROR" } }] }],
       [502, "<html>bad gateway</html>"]
     ].each do |code, body|
       ShopifyFixture.run do |run|

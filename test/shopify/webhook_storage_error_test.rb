@@ -14,6 +14,30 @@ class ShopifyWebhookStorageErrorTest < Minitest::Test
     "read-only" => ->(path) { File.write(path, "").then { File.chmod(0o400, path) } }
   }.freeze
 
+  # One shop's success says nothing about another shop's ledger.
+  def test_health_stays_bad_while_one_of_two_ledgers_refuses_writes
+    ShopifyFixture.run do |run|
+      run.configure(databases: { "eu" => "eu.sqlite3" })
+      path = File.join(File.dirname(run.database), "config.json")
+      config = JSON.parse(File.read(path))
+      config["shops"][BETA]["database"] = "eu"
+      File.write(path, JSON.generate(config))
+      run.with_endpoint do
+        [ALPHA, BETA].each { |shop| assert_equal 200, run.deliver("first", shop: shop) }
+        health = -> { run.connection.get("/healthz").code }
+        change = ->(sql) { SQLite3::Database.new(run.database) { |db| db.execute(sql) } }
+        change.call("CREATE TRIGGER full BEFORE INSERT ON inbox BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        assert_equal 503, run.deliver("second")
+        assert_equal 200, run.deliver("second", shop: BETA)
+        assert_equal "503", health.call
+
+        change.call("DROP TRIGGER full")
+        assert_equal 200, run.deliver("second")
+        assert_equal "200", health.call
+      end
+    end
+  end
+
   def test_every_storage_failure_is_a_plain_retryable_503_and_is_logged
     BROKEN.each do |name, damage|
       ShopifyFixture.run do |run|

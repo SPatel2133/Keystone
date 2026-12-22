@@ -57,6 +57,10 @@ module ShopifyLedger
       end
     end
 
+    # Shopify failed with an internal error of its own. It is retried like any
+    # outage, but one order can cause it every time while the shop is fine.
+    class InternalError < Transient; end
+
     RETRY_STATUSES = [429, 500, 502, 503, 504].freeze
     BASE_DELAY = 0.25
     MAX_DELAY = 2.0
@@ -223,10 +227,10 @@ module ShopifyLedger
       end
 
       body = StrictJSON.parse(raw)
-      if body.is_a?(Hash) && body["errors"].is_a?(Array) &&
-         body["errors"].any? { |e| e.is_a?(Hash) && e.dig("extensions", "code") == "THROTTLED" }
-        raise Transient.new("Admin API throttled the query", bucket_wait(body))
-      end
+      codes = error_codes(body)
+      raise Transient.new("Admin API throttled the query", bucket_wait(body)) if codes.include?("THROTTLED")
+      raise InternalError, "Admin API reported an internal error" if codes.uniq == ["INTERNAL_SERVER_ERROR"]
+
       unless body.is_a?(Hash) && (!body.key?("errors") || body["errors"] == []) && body["data"].is_a?(Hash)
         raise Error, "Admin API returned GraphQL errors or missing data"
       end
@@ -245,6 +249,13 @@ module ShopifyLedger
     rescue IOError, SocketError, SystemCallError, Net::ProtocolError, Net::HTTPBadResponse,
            Net::HTTPHeaderSyntaxError, Timeout::Error, OpenSSL::SSL::SSLError, Zlib::Error => error
       raise Transient, "Admin API request failed (#{error.class})"
+    end
+
+    def error_codes(body)
+      errors = body["errors"] if body.is_a?(Hash)
+      return [] unless errors.is_a?(Array)
+
+      errors.map { |error| error["extensions"]["code"] if error.is_a?(Hash) && error["extensions"].is_a?(Hash) }
     end
 
     # The socket timeouts limit each read, so a reply dripped a byte at a time

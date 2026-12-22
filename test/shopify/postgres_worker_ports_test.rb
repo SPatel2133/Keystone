@@ -39,6 +39,7 @@ ShopifyPostgresDrainTest = ShopifyPostgresPort.port(
   port_source("drain_test", :ShopifyDrainTest),
   # SQLite's file lock, its in-process worker class, PID claims and command usage.
   except: %i[test_busy_payment_write_does_not_consume_an_attempt test_drain_stops_after_the_requested_outcome
+             test_a_storage_failure_while_recording_does_not_use_up_an_attempt
              test_claim_of_a_dead_process_is_taken_over_but_a_live_claim_is_respected test_worker_rejects_bad_drain_arguments]
 )
 

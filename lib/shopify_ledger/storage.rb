@@ -292,12 +292,14 @@ module ShopifyLedger
       # A holder this slow is stuck or doing something long, such as a shop move.
       # A webhook waits this long plus its busy timeout before it answers 503.
       LIMIT = 1.0
+      # After that, writers skip the queue for this long and then line up again.
+      SKIP = 1.0
 
       class Expired < StandardError; end
       private_constant :Expired
 
-      # Files whose holder outlasted LIMIT: nobody else waits for it again.
-      @stuck = {}
+      # Until when to skip the queue, for files whose holder outlasted LIMIT.
+      @skip_until = {}
       @unavailable = {}
 
       class << self
@@ -312,16 +314,17 @@ module ShopifyLedger
         private
 
         def wait(lock, database)
-          if lock.flock(File::LOCK_EX | File::LOCK_NB)
-            @stuck.delete(database)
-          elsif !@stuck[database]
-            Timeout.timeout(LIMIT, Expired) { lock.flock(File::LOCK_EX) }
-          end
+          return if lock.flock(File::LOCK_EX | File::LOCK_NB)
+          return if now < @skip_until.fetch(database, 0)
+
+          Timeout.timeout(LIMIT, Expired) { lock.flock(File::LOCK_EX) }
         rescue Expired
-          @stuck[database] = true
+          @skip_until[database] = now + SKIP
         rescue SystemCallError => error
           unavailable(database, error) # A filesystem without locks.
         end
+
+        def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
         # Locking needs no write access, so a user who can only read the lock
         # file still takes turns with the one who created it.

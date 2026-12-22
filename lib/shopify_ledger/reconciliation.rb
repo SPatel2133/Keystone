@@ -19,17 +19,24 @@ module ShopifyLedger
     FIRST_LOOKBACK = 7 * 24 * 60 * 60
     OVERLAP = 5 * 60
 
-    Run = Struct.new(:id, :window_start, :window_end, :cursor, :pages, :resumed, keyword_init: true)
+    # After this many tries at a page whose orders all get internal errors, they
+    # are left to the workers so that the rest of the window can go on.
+    PATIENCE = 5
+
+    Run = Struct.new(:id, :window_start, :window_end, :cursor, :pages, :attempts, :resumed, keyword_init: true)
 
     # One order's payment entries, or why there are none.
-    Fetched = Struct.new(:order_id, :entries, :error) do
+    Fetched = Struct.new(:order_id, :entries, :error, :left_to_workers) do
       # An order with unusable data is set aside. Any other error says nothing
       # about the order, so its page has to be fetched again.
-      def failed? = !error.nil? && !error.is_a?(Admin::BadOrder) && !error.is_a?(Payments::Error)
+      def answered? = !entries.nil? || error.is_a?(Admin::BadOrder) || error.is_a?(Payments::Error)
+      def failed? = !answered? && !left_to_workers
+      def internal_error? = error.is_a?(Admin::InternalError)
     end
 
-    # Orders this run set aside because their data could not be recorded.
-    attr_reader :parked_orders
+    # Orders this run set aside because their data could not be recorded, and
+    # orders it left to the workers to try again.
+    attr_reader :parked_orders, :queued_orders
 
     # Runs, checkpoints and payments live in the shop's SQLite file by default,
     # or in Postgres::Store. The SQL here is valid in both.
@@ -38,7 +45,10 @@ module ShopifyLedger
       @clock = clock
       @store = store
       @parked_orders = 0
+      @queued_orders = 0
     end
+
+    def leftovers = { parked_orders: parked_orders, queued_orders: queued_orders }.reject { |_, count| count.zero? }
 
     # Returns the shop's checkpoint after finishing any interrupted window and
     # then one fresh window ending now.
@@ -107,7 +117,7 @@ module ShopifyLedger
             UPDATE reconciliation_runs
             SET status = 'running', attempts = attempts + 1, updated_at = ?, last_error = NULL
             WHERE shop = ? AND status <> 'completed'
-            RETURNING id, window_start, window_end, cursor, pages
+            RETURNING id, window_start, window_end, cursor, pages, attempts
           SQL
           next build(resumable, resumed: true) if resumable
 
@@ -129,7 +139,7 @@ module ShopifyLedger
             INSERT INTO reconciliation_runs (shop, window_start, window_end, status, started_at, updated_at)
             VALUES (?, ?, ?, 'running', ?, ?)
             ON CONFLICT DO NOTHING
-            RETURNING id, window_start, window_end, cursor, pages
+            RETURNING id, window_start, window_end, cursor, pages, attempts
           SQL
           next :retry unless row
 
@@ -139,8 +149,9 @@ module ShopifyLedger
     end
 
     def build(row, resumed:)
-      id, window_start, window_end, cursor, pages = row
-      Run.new(id: id, window_start: window_start, window_end: window_end, cursor: cursor, pages: pages, resumed: resumed)
+      id, window_start, window_end, cursor, pages, attempts = row
+      Run.new(id: id, window_start: window_start, window_end: window_end, cursor: cursor, pages: pages,
+              attempts: attempts, resumed: resumed)
     end
 
     def finish(admin, shop, run)
@@ -170,7 +181,8 @@ module ShopifyLedger
           raise Admin::Error, "Admin API repeated a reconciliation page cursor"
         end
 
-        orders = fetch_orders(admin, order_ids)
+        stuck = run.attempts >= PATIENCE && pages == run.pages
+        orders = leave_to_workers(fetch_orders(admin, order_ids), stuck: stuck)
         if (failed = orders.find(&:failed?))
           # What did arrive is kept, but the page is not passed.
           record(shop, source, orders.reject(&:failed?))
@@ -185,8 +197,18 @@ module ShopifyLedger
       end
     end
 
+    # When Shopify answers for other orders on the page, an internal error is that
+    # one order's trouble. The workers try it again, waiting longer each time, and
+    # the page goes on. When it answers for none, the shop itself may be in
+    # trouble, so the run fails and is tried again first.
+    def leave_to_workers(orders, stuck:)
+      return orders unless stuck || orders.any?(&:answered?)
+
+      orders.each { |order| order.left_to_workers = order.internal_error? }
+    end
+
     # Threads only talk to Shopify; the caller alone touches the database. After
-    # a failure no further order is started.
+    # an outage no further order is started.
     def fetch_orders(admin, order_ids)
       queue = Queue.new
       order_ids.each_with_index { |order_id, index| queue << [order_id, index] }
@@ -196,7 +218,7 @@ module ShopifyLedger
         Thread.new do
           while (order_id, index = queue.pop)
             orders[index] = fetch_order(admin, order_id)
-            queue.clear if orders[index].failed?
+            queue.clear if orders[index].failed? && !orders[index].internal_error?
           end
         end
       end
@@ -225,17 +247,17 @@ module ShopifyLedger
     end
 
     def record(shop, source, orders)
-      parked = []
+      left_over = []
       @storage.connect do |db|
         @storage.transaction(db) do
           orders.each do |order|
             error = record_order(db, shop, source, order)
-            parked << [order.order_id, error] if error
+            left_over << [order, error] if error
           end
           yield db if block_given?
         end
       end
-      parked.each { |order_id, error| report_parked(shop, order_id, error) }
+      left_over.each { |order, error| report(shop, order, error) }
     end
 
     # Returns nil, or the error for which the order was set aside. The savepoint
@@ -253,25 +275,28 @@ module ShopifyLedger
         end
         db.execute("RELEASE SAVEPOINT reconciled_order")
       end
-      set_aside(db, shop, order.order_id, source, error) if error
+      add_delivery(db, shop, order, source, error) if error
       error
     end
 
-    # An order whose data cannot be recorded would fail every later run on the
-    # same page, so nothing after it would ever be repaired. It becomes a parked
-    # delivery instead: status flags it and an operator can retry it.
-    def set_aside(db, shop, order_id, source, error)
+    # An order that cannot be recorded would fail every later run on the same
+    # page, so nothing after it would ever be repaired. It becomes a delivery
+    # instead. One with unusable data is parked: status flags it and an operator
+    # can retry it. One that Shopify could not answer for is left to the workers.
+    def add_delivery(db, shop, order, source, error)
       now = Time.now.to_i
-      db.execute(<<~SQL, [shop, "#{source}:#{order_id}", order_id, now, now, now, error.message.scrub.delete("\u0000")])
+      parked_at = now unless order.left_to_workers
+      db.execute(<<~SQL, [shop, "#{source}:#{order.order_id}", order.order_id, now, now, parked_at, error.message.scrub.delete("\u0000")])
         INSERT INTO inbox (shop, webhook_id, topic, order_id, received_at, last_attempt_at, parked_at, last_error, attempts)
         VALUES (?, ?, 'reconciliation', ?, ?, ?, ?, ?, 1)
         ON CONFLICT (shop, webhook_id) DO NOTHING
       SQL
     end
 
-    def report_parked(shop, order_id, error)
-      @parked_orders += 1
-      Log.event("reconciliation_order_parked", shop: shop, order: order_id, error: "#{error.class}: #{error.message}")
+    def report(shop, order, error)
+      order.left_to_workers ? @queued_orders += 1 : @parked_orders += 1
+      Log.event("reconciliation_order_#{order.left_to_workers ? "queued" : "parked"}",
+                shop: shop, order: order.order_id, error: "#{error.class}: #{error.message}")
     end
 
     def record_failure(run, error)
@@ -279,7 +304,7 @@ module ShopifyLedger
       # so the next attempt rescans the window from the first page. An outage
       # says nothing about the cursor. Reapplying pages is idempotent by
       # transaction identity.
-      restart = @first_request_of_resume && !error.is_a?(Admin::Transient)
+      restart = @first_request_of_resume && (!error.is_a?(Admin::Transient) || error.is_a?(Admin::InternalError))
       @storage.connect do |db|
         @storage.transaction(db) do
           db.execute(<<~SQL, [error.message, Time.now.to_i, restart ? 1 : 0, run.pages, restart ? 1 : 0, run.pages, run.id])

@@ -102,7 +102,7 @@ module ShopifyLedger
     def self.reconcile(config, shop)
       reconciliation = Reconciliation.new(config)
       result = { shop: shop, synced_through: reconciliation.run(shop) }
-      reconciliation.parked_orders.zero? ? result : result.merge(parked_orders: reconciliation.parked_orders)
+      result.merge(reconciliation.leftovers)
     end
 
     def self.reconcile_all

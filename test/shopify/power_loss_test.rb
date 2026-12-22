@@ -72,6 +72,8 @@ class ShopifyPowerLossTest < Minitest::Test
       receive.call("after")
       stored = storage.connect { |db| db.execute("SELECT webhook_id FROM inbox").flatten }
       assert_equal ["after"], stored, "the delivery went to the file now in place"
+    ensure
+      inbox&.close
     end
   end
 end

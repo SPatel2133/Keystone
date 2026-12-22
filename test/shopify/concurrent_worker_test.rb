@@ -101,6 +101,26 @@ class ShopifyConcurrentWorkerTest < Minitest::Test
     end
   end
 
+  def test_a_delivery_that_arrives_during_a_slow_fetch_does_not_wait_for_it
+    ShopifyFixture.run do |run|
+      run.configure(worker_concurrency: 4)
+      release = Queue.new
+      run.admin.arrange(ALPHA, "OrderPayments", order(1), body(1)) { release.pop }
+      run.admin.arrange(BETA, "OrderPayments", order(2), body(2))
+      queue(run, ALPHA, [1])
+      stdin, stdout, stderr, waiter = run.spawn("bin/shopify-worker", "--drain")
+      stdin.close
+      deadline = Time.now + 8
+      sleep 0.02 until run.admin.requests.size == 1 || Time.now > deadline
+      queue(run, BETA, [2])
+      sleep 0.02 until processed(run, BETA) == 1 || Time.now > deadline
+      assert_equal [0, 1], [processed(run, ALPHA), processed(run, BETA)]
+      release.close
+      assert waiter.value.success?, stderr.read
+      assert_equal 2, JSON.parse(stdout.read).fetch("processed")
+    end
+  end
+
   def test_a_failing_shop_drops_to_one_slot_until_it_recovers
     ShopifyFixture.run do |run|
       run.configure(worker_concurrency: 4, worker_shop_concurrency: 4)

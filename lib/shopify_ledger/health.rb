@@ -12,14 +12,17 @@ module ShopifyLedger
       @config = config
       @postgres_url = postgres_url
       @lock = Mutex.new
+      @failures = Mutex.new
+      @failed_at = {}
     end
 
-    def failed! = @failed_at = Deadlines.now
-    def recovered! = @failed_at = nil
+    # Kept per database: one shop's success says nothing about another's file.
+    def failed!(database) = @failures.synchronize { @failed_at[database] = Deadlines.now }
+    def recovered!(database) = @failures.synchronize { @failed_at.delete(database) }
 
     def usable?
-      failed_at = @failed_at
-      return false if failed_at && Deadlines.now - failed_at < FAILURE_MEMORY
+      recent = @failures.synchronize { @failed_at.values.any? { |at| Deadlines.now - at < FAILURE_MEMORY } }
+      return false if recent
       return postgres_usable? if @postgres_url
 
       @config.all_databases.all? { |path| sqlite_usable?(path) }

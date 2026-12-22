@@ -24,9 +24,10 @@ module ShopifyLedger
 
     def storage_errors = [SQLite3::Exception]
 
-    # A drain keeps one connection open; a single step opens its own.
-    def connect(&block) = @db ? yield(@db) : @storage.connect(&block)
+    def connect = yield(@db)
 
+    # Open from claim to result, so bin/shopify-restore sees the ledger is in use
+    # and cannot put another file in its place during a fetch.
     def open_session
       @db = @storage.open
     end
@@ -35,6 +36,9 @@ module ShopifyLedger
       @db&.close
       @db = nil
     end
+
+    alias open_step open_session
+    alias close_step close_session
 
     def transaction
       connect { |db| Storage.transaction(db) { yield db } }
@@ -110,9 +114,7 @@ module ShopifyLedger
           applied = apply(db, delivery, entries)
           db.execute("RELEASE delivery")
           return applied && Outcome.new("processed", delivery, *applied)
-        rescue Payments::Error, SQLite3::Exception => failure
-          raise unless db.transaction_active?
-
+        rescue Payments::Error, SQLite3::ConstraintException => failure
           db.execute("ROLLBACK TO delivery")
           db.execute("RELEASE delivery")
           error = failure
@@ -142,7 +144,8 @@ module ShopifyLedger
       "processed"
     rescue SQLite3::BusyException => error
       deferred(delivery, error) { |db| defer_busy(db, delivery, error) }
-    rescue Admin::Error, Payments::Error, SQLite3::Exception => error
+    rescue Admin::Error, Payments::Error, SQLite3::ConstraintException => error
+      # Any other storage error, such as a full disk, is not the delivery's fault.
       deferred(delivery, error) { |db| defer(db, delivery, error) }
     end
 

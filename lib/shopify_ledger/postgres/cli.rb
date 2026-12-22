@@ -69,7 +69,7 @@ module ShopifyLedger
       config.api(shop)
       reconciliation = Reconciliation.new(config, store: Store.new(db))
       result = { shop: shop, synced_through: reconciliation.run(shop) }
-      reconciliation.parked_orders.zero? ? result : result.merge(parked_orders: reconciliation.parked_orders)
+      result.merge(reconciliation.leftovers)
     end
 
     # One shop's failure is reported and does not stop the others.

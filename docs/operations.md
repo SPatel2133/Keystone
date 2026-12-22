@@ -63,8 +63,12 @@ parked deliveries, and a reconciliation checkpoint over two hours old.
 An order whose data cannot be recorded is set aside, and the rest of the shop's
 orders continue. `bin/reconcile` reports `parked_orders`, `bin/shopify-status`
 exits 2, and `bin/shopify-deliveries list SHOP --state parked` shows the order and
-the reason. Once it is fixed, retry it like any parked delivery. An error that
-affects the whole shop, such as a revoked token, still stops the run.
+the reason. Once it is fixed, retry it like any parked delivery.
+
+When Shopify answers for the other orders on a page but keeps returning an internal
+error for one, that order is left to the workers, which try it again with growing
+waits. `bin/reconcile` reports it under `queued_orders`. An error that affects the
+whole shop, such as a revoked token or an outage, still stops the run.
 
 If this machine's clock was ahead during a run, `bin/shopify-status` says the
 checkpoint is in the future. Fix the clock and reconcile: the scan restarts from

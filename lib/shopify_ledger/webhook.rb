@@ -158,9 +158,10 @@ module ShopifyLedger
     end
 
     def store(response, notes, **delivery)
-      inbox = @postgres || @inboxes.fetch(@config.database_for(delivery[:shop]))
+      database = @postgres ? :postgres : @config.database_for(delivery[:shop])
+      inbox = @postgres || @inboxes.fetch(database)
       stored = inbox.receive(**delivery, after_commit: @after_commit)
-      @health.recovered!
+      @health.recovered!(database)
       respond(response, notes, 200)
       notes[:reason] = stored ? "stored" : "duplicate"
     rescue Inbox::IdentityConflict
@@ -168,12 +169,12 @@ module ShopifyLedger
     rescue SQLite3::BusyException, SQLite3::LockedException
       unstored(response, notes, "storage_busy")
     rescue Storage::Replaced => error
-      @health.failed!
+      @health.failed!(database)
       unstored(response, notes, "storage_replaced", error: error, retry_after: 60)
     rescue StandardError => error
       # A full disk, a damaged or foreign file, a lost database server. The
       # sender learns only that it should try again; the log says what failed.
-      @health.failed!
+      @health.failed!(database)
       unstored(response, notes, "storage_unavailable", error: error)
     end
 

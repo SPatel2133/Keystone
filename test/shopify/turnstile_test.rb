@@ -115,6 +115,24 @@ class ShopifyTurnstileTest < Minitest::Test
     assert_equal 1, count
   end
 
+  # One slow moment must not take a process out of the queue for good, or it
+  # would lose to every writer that is still in line.
+  def test_after_a_slow_holder_writers_line_up_again
+    turnstile = ShopifyLedger::Storage::Turnstile
+    held = holder
+    connect(busy_timeout: 0) { |db| assert_raises(SQLite3::BusyException) { write(db, "gives up waiting") } }
+    sleep turnstile::SKIP + 0.2
+    waited = nil
+    waiting = Thread.new do
+      connect(busy_timeout: 0) { |db| waited = seconds { write(db, "waits in line") } }
+    end
+    sleep 0.3
+    Process.kill("KILL", held.pid)
+    waiting.join
+    assert_operator waited, :>=, 0.2, "it blocked on the queue instead of going straight to a locked database"
+    assert_equal 1, count
+  end
+
   def test_a_frozen_holder_delays_writers_only_briefly_and_only_once
     held = holder
     Process.kill("STOP", held.pid)
