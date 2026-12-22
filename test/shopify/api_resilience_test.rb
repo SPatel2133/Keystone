@@ -1,5 +1,6 @@
 require "minitest/autorun"
 require_relative "../../lib/event_consumer/bundle"
+require_relative "../../lib/shopify_ledger/admin"
 require_relative "../support/shopify_scenarios"
 
 class ShopifyApiResilienceTest < Minitest::Test

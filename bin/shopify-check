@@ -1,7 +1,47 @@
 #!/usr/bin/env ruby
+# Runs the Shopify test suite, one process per file, several at a time. With
+# Minitest arguments, such as -n /drain/, it runs every file in one process.
+ENV["SHOPIFY_TEST_SKIP_DRIVE_FLUSH"] ||= "1"
 require_relative "../lib/event_consumer/bundle"
-require "minitest/autorun"
 
 files = Dir[File.expand_path("../test/shopify/*_test.rb", __dir__)].sort
 abort "no Shopify tests found" if files.empty?
-files.each { |test| require test }
+
+unless ARGV.empty?
+  require "minitest/autorun"
+  files.each { |test| require test }
+  return
+end
+
+require "etc"
+require "open3"
+require "rbconfig"
+
+started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+bundle = File.expand_path("../lib/event_consumer/bundle", __dir__)
+# The slowest file goes first, so it does not run alone at the end.
+queue = Queue.new
+files.partition { |file| file.end_with?("model_test.rb") }.flatten.each { |file| queue << file }
+queue.close
+lock = Mutex.new
+totals = Hash.new(0)
+failed = []
+Array.new((Etc.nprocessors / 2).clamp(2, 6)) do
+  Thread.new do
+    while (file = queue.pop)
+      output, status = Open3.capture2e(RbConfig.ruby, "-r#{bundle}", "-rminitest/autorun", file)
+      summary = output[/^\d+ runs, .*$/]
+      lock.synchronize do
+        summary&.scan(/(\d+) (\w+)/) { |count, name| totals[name] += count.to_i }
+        passed = status.success? && summary
+        failed << File.basename(file) unless passed
+        puts "#{passed ? "ok  " : "FAIL"} #{File.basename(file)}: #{summary || "did not finish"}"
+        puts output unless passed
+      end
+    end
+  end
+end.each(&:join)
+
+elapsed = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).round(1)
+puts "#{files.size} files in #{elapsed} s: " + %w[runs assertions failures errors skips].map { |name| "#{totals[name]} #{name}" }.join(", ")
+abort "failed: #{failed.join(", ")}" unless failed.empty?

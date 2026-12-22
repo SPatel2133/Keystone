@@ -2,6 +2,7 @@
 # Randomized crash testing of the Shopify ledger. See test/support/shopify_fuzz.rb.
 #   bin/shopify-fuzz [--seed N] [--steps N] [--runs N] [--processes]
 #   bin/shopify-fuzz --replay tmp/fuzz-failure-SEED.json
+ENV["SHOPIFY_TEST_SKIP_DRIVE_FLUSH"] ||= "1"
 require_relative "../lib/event_consumer/bundle"
 require_relative "../test/support/shopify_fuzz"
 

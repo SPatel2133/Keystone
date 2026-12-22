@@ -86,20 +86,28 @@ class ShopifyPowerLossTest < Minitest::Test
     saved ? ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = saved : ENV.delete("SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK")
   end
 
-  # Without this the simulation above would not describe the real process.
+  # Without this the simulation above would not describe the real process. It
+  # runs in a clean process because the suite skips the drive-cache flush.
   def test_every_ledger_connection_flushes_each_commit
-    Dir.mktmpdir do |directory|
-      path = File.join(directory, "ledger.sqlite3")
+    script = <<~RUBY
+      require_relative #{File.expand_path("../../lib/event_consumer/bundle", __dir__).inspect}
+      require_relative #{File.expand_path("../../lib/shopify_ledger/move_shop", __dir__).inspect}
       settings = lambda do |db, schema = "main"|
-        [db.get_first_value("PRAGMA #{schema}.journal_mode"), db.get_first_value("PRAGMA #{schema}.synchronous"),
-         db.get_first_value("PRAGMA fullfsync"), db.get_first_value("PRAGMA checkpoint_fullfsync")]
+        ["\#{schema}.journal_mode", "\#{schema}.synchronous", "fullfsync", "checkpoint_fullfsync"].map { |name| db.get_first_value("PRAGMA \#{name}") }
       end
-      ShopifyLedger::Storage.new(path).connect { |db| assert_equal ["wal", 2, 1, 1], settings.call(db) }
-      # An existing log-mode file must not fall back to the unflushed default.
-      ShopifyLedger::Storage.new(path).connect { |db| assert_equal ["wal", 2, 1, 1], settings.call(db) }
-      other = File.join(directory, "eu.sqlite3")
+      path, other = ARGV
+      # The second open is of a file already in log mode, which must not fall back to the unflushed default.
+      2.times { ShopifyLedger::Storage.new(path).connect { |db| p settings.call(db) } }
       ShopifyLedger::Storage.new(other).connect { nil }
-      ShopifyLedger::MoveShop.attached(path, other) { |db| assert_equal ["wal", 2, 1, 1], settings.call(db, "other") }
+      ShopifyLedger::MoveShop.attached(path, other) { |db| p settings.call(db, "other") }
+    RUBY
+    Dir.mktmpdir do |directory|
+      program = File.join(directory, "settings.rb")
+      File.write(program, script)
+      stdout, stderr, status = Open3.capture3(CrashHarness::CLEAN_ENV.merge("RUBYLIB" => nil), RbConfig.ruby, program,
+                                              File.join(directory, "ledger.sqlite3"), File.join(directory, "eu.sqlite3"))
+      assert status.success?, stderr
+      assert_equal [%(["wal", 2, 1, 1])] * 3, stdout.lines(chomp: true)
     end
   end
 
