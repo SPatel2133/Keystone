@@ -38,6 +38,22 @@ See the [Shopify verification runs](../VERIFICATION.md#shopify-verification) and
 
 Both consumers share one lockfile. CI uses the Ruby version in `.ruby-version` on Ubuntu 22.04.
 
+## Sudden kills and power cuts
+
+`ruby benchmark/shopify_kill.rb 30 32 7` kills the webhook server 30 times while 32
+senders are posting. Every webhook that was answered 200 must then be in the ledger
+exactly once.
+
+`test/shopify/power_loss_test.rb` simulates a power cut. It records the write-ahead
+log while webhooks arrive and orders are recorded, then cuts it at the end of every
+frame and at random bytes inside each frame, with and without garbage after the cut.
+SQLite reopens each copy, which must hold exactly what some commit left, and at least
+everything confirmed before the cut. It relies on the drive honouring flushes, and no
+real plug was pulled.
+
+Workers, moves and the webhook server are also killed at chosen moments: before a
+commit, just after it, and in the middle of a request to Shopify.
+
 ## Randomized crash testing
 
 `bin/shopify-fuzz [--seed N] [--steps N] [--runs N] [--processes]` expands each

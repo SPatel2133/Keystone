@@ -1,4 +1,61 @@
-# Shopify operations verification on Linux
+# Verification log
+
+Every recorded run, newest release first. Each section says what was run, on what, and what
+it does not show.
+
+## Scale and recovery, measured
+
+Apple M5 (16 GiB), Ruby 3.4.13, SQLite 3.54.1, PostgreSQL 16.16 on the same Mac, with the
+drive flush on. Shopify is the local fake. "Before" is `aba61aa`, measured the same night with
+the same scripts, taking turns with the new version. The table with every number is in
+[docs/benchmarks.md](docs/benchmarks.md).
+
+- **Webhooks while two workers clear a backlog.** `shopify_ingest.rb 4000 32 2 12000 16`, three
+  runs each: 400–453/s before and 1,609–1,635/s after. Before, 224–288 requests per run got a
+  retryable 503. After, none did. The workers themselves also finished more: 700–720 orders/s
+  before, 1,107–1,148/s after.
+- **Webhooks with no workers** did not change: 2,501–2,583/s before, 2,522–2,590/s after.
+- **Reconciling 200 orders** at 50 ms per reply, two runs each: 14.6–14.8 s before, 1.99 s with 8
+  parallel fetches and 1.34–1.36 s with 16.
+- **PostgreSQL**, one worker with 16 fetches: 16.5–16.8 orders/s before, 219–224/s after. A healthy
+  shop waited 104 s for another shop's outage before (one run) and 0.42–0.43 s after (two runs).
+- **100 connections that send nothing.** One webhook then took 29.7 s before and 4.5 s after, one
+  run each. Shopify gives up after 5 s.
+- **Requests to Shopify** over a simulated 30 ms round trip: 111 ms each before, 38 ms after,
+  because the connection is kept.
+- **SIGKILL under load.** `shopify_kill.rb 30 32 7` confirmed 21,257 of 22,217 webhooks before the
+  kills. None was lost and none was stored twice. 472 had been stored without a confirmation.
+- **Simulated power cuts.** 2,628 cuts, all recovered.
+- **Tests.** `bin/shopify-check` with PostgreSQL passed 324 runs / 5,784 assertions with no skips in
+  about a minute, and `bin/check` passed 29 / 483. `bin/shopify-fuzz` with seed 20261222 passed 12 × 200 steps,
+  3 × 60 with `--processes` and 3 × 120 with `--postgres`.
+- **What this does not show.** One Mac, a simulated Shopify and simulated power cuts. No network
+  file system, no PostgreSQL on another machine, and no production traffic.
+
+### Found by attacking the finished code
+
+After the changes were combined, a review tried to break them. It found these, all fixed, each with
+a test that fails without the fix:
+
+- **A restore over a missing ledger replayed its old log.** With the ledger file gone and its
+  `-wal` still there, SQLite applied that log to the restored backup and corrupted it. Leftover
+  logs are now set aside.
+- **A restore during a single-step fetch could complete a refund nobody had read.** The worker
+  closed the ledger while it waited for Shopify, so the restore was allowed, and new deliveries
+  reused the ids it had claimed. The ledger now stays open from claim to result.
+- **One slow moment took a process out of the writer queue for good** while other writers stayed
+  busy. In a test with three heavy writers, 56 of its next 100 webhooks got a 503. It now lines up
+  again after a second.
+- **One order that Shopify could only answer with an internal error stopped a shop's
+  reconciliation.** Such an order now goes to the workers.
+- **A delivery that arrived during a slow fetch waited for it,** with three of four slots free.
+- **`/healthz` turned green** when one shop's ledger worked, while another's still failed.
+- **A backup from an older version was refused.** It is now upgraded as a copy.
+
+Two older gaps were closed as well: a full disk used up a delivery's attempts, and three guards had
+no test that failed without them.
+
+## Operations release, on Linux
 
 Branch `devin/1795078530-shopify-operations`, based on `66ab683`. The machine was Linux x86_64 (8 vCPU Intel Xeon, kernel 6.8, 32 GiB) running Ruby 3.4.13, Bundler 4.1.0, SQLite 3.54.1 and the sqlite3 2.10.2 gem. Every database was disposable. The Shopify Admin API was the local synthetic GraphQL server, and no credentials or merchant data were used.
 
