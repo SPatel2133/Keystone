@@ -35,10 +35,10 @@ module ShopifyLedger
           CHECK (NOT (processed = 1 AND parked_at IS NOT NULL))
         )
       SQL
-      "CREATE INDEX IF NOT EXISTS inbox_eligible ON inbox (id) WHERE processed = 0 AND parked_at IS NULL",
-      "CREATE INDEX IF NOT EXISTS inbox_by_shop_order ON inbox (shop, order_id)",
       "ALTER TABLE inbox ADD COLUMN IF NOT EXISTS last_attempt_at BIGINT",
       "ALTER TABLE inbox ADD COLUMN IF NOT EXISTS requeues INTEGER NOT NULL DEFAULT 0",
+      "CREATE INDEX IF NOT EXISTS inbox_eligible ON inbox (id) WHERE processed = 0 AND parked_at IS NULL",
+      "CREATE INDEX IF NOT EXISTS inbox_by_shop_order ON inbox (shop, order_id)",
       <<~SQL,
         CREATE TABLE IF NOT EXISTS transactions (
           shop TEXT NOT NULL,
@@ -94,7 +94,16 @@ module ShopifyLedger
       SQL
       "CREATE UNIQUE INDEX IF NOT EXISTS one_open_run_per_shop ON reconciliation_runs (shop) WHERE status <> 'completed'"
     ].freeze
-    TABLES = %w[inbox transactions payment_events checkpoints reconciliation_starts reconciliation_runs].freeze
+    # Each step upgrades what the one before left. The first also adopts tables
+    # made before versions were recorded, so it only adds what is missing. Its
+    # column additions come before its indexes: taking the strongest lock first
+    # means the upgrade cannot deadlock by asking for more later.
+    MIGRATIONS = [SCHEMA].freeze
+    # How long an upgrade waits for a busy table before giving up, so it does
+    # not leave webhooks and workers queued behind it.
+    MIGRATION_LOCK_TIMEOUT_MS = 2000
+    TABLES = %w[inbox transactions payment_events checkpoints reconciliation_starts reconciliation_runs
+                schema_migrations].freeze
 
     def self.scratch_schema_name
       "shopify_ledger_scratch_#{Process.pid}_#{SecureRandom.hex(4)}"
@@ -152,15 +161,42 @@ module ShopifyLedger
       def transaction(&block) = @connection.transaction { block.call(self) }
       def close = @connection.close
 
+      # Every command calls this, so a current schema is only read: DDL locks
+      # tables even when there is nothing left to create.
       def migrate
+        return self if schema_version == MIGRATIONS.size
+
         @connection.transaction do
+          # Another process may be upgrading; wait for it rather than give up.
+          @connection.exec("SET LOCAL statement_timeout = 0")
+          @connection.exec("SET LOCAL lock_timeout = 0")
           @connection.exec("SELECT pg_advisory_xact_lock(7243105118)")
-          SCHEMA.each { |statement| @connection.exec(statement) }
+          @connection.exec("SET LOCAL lock_timeout = #{MIGRATION_LOCK_TIMEOUT_MS}")
+          upgrade
         end
         self
       end
 
       private
+
+      def schema_version
+        return 0 unless get_first_value("SELECT to_regclass('schema_migrations') IS NOT NULL")
+
+        get_first_value("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+      end
+
+      def upgrade
+        # Creating the table first also refreshes what this session knows about
+        # it: asking by name can answer from before the wait for the lock.
+        @connection.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at BIGINT NOT NULL)")
+        version = get_first_value("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+        raise ArgumentError, "incompatible PostgreSQL ledger schema (version #{version})" if version > MIGRATIONS.size
+
+        MIGRATIONS.drop(version).each.with_index(version + 1) do |statements, step|
+          statements.each { |statement| @connection.exec(statement) }
+          execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)", [step, Time.now.to_i])
+        end
+      end
 
       def configure
         @connection.exec("SET client_min_messages TO warning")

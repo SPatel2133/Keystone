@@ -330,6 +330,55 @@ class ShopifyPostgresTest < Minitest::Test
     end
   end
 
+  # What PostgreSQL made of the block, run on its own connection while this
+  # test's connection holds the lock that pg_dump or a long report would.
+  def while_the_inbox_is_being_read
+    @db.transaction do |db|
+      db.execute("SELECT COUNT(*) FROM inbox")
+      attempt = Thread.new do
+        other = ShopifyLedger::Postgres::Database.new(URL)
+        yield other
+      rescue PG::Error => error
+        error
+      ensure
+        other&.close
+      end
+      assert attempt.join(30), "the migration never gave up"
+      attempt.value
+    end
+  end
+
+  def schema_version = @db.get_first_value("SELECT MAX(version) FROM schema_migrations")
+
+  def test_a_current_schema_is_not_locked_again_by_every_command
+    result = while_the_inbox_is_being_read { |db| db.migrate && :migrated }
+    assert_equal :migrated, result
+  end
+
+  def test_a_database_from_before_versioning_is_upgraded_with_its_rows
+    receive("kept", 1)
+    @db.execute("DROP TABLE IF EXISTS schema_migrations")
+    @db.execute("ALTER TABLE inbox DROP COLUMN last_attempt_at, DROP COLUMN requeues")
+    @db.migrate
+    assert_equal [["kept", 0, nil]], @db.execute("SELECT webhook_id, requeues, last_attempt_at FROM inbox")
+    assert_equal ShopifyLedger::Postgres::MIGRATIONS.size, schema_version
+  end
+
+  def test_an_upgrade_gives_up_on_a_busy_table_and_can_be_run_again
+    @db.execute("DROP TABLE IF EXISTS schema_migrations")
+    result = while_the_inbox_is_being_read(&:migrate)
+    assert_kind_of PG::LockNotAvailable, result
+    assert_nil @db.get_first_value("SELECT to_regclass('schema_migrations')::text")
+    @db.migrate
+    assert_equal ShopifyLedger::Postgres::MIGRATIONS.size, schema_version
+  end
+
+  def test_a_schema_from_a_newer_version_is_refused
+    @db.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, 0)", [ShopifyLedger::Postgres::MIGRATIONS.size + 1])
+    error = assert_raises(ArgumentError) { @db.migrate }
+    assert_match(/incompatible/, error.message)
+  end
+
   def test_scratch_url_appends_search_path_with_or_without_existing_query
     assert_equal "postgres://user:pass@localhost/ledger?options=-csearch_path%3Dscratch",
                  ShopifyLedger::Postgres.scratch_url("postgres://user:pass@localhost/ledger", "scratch")
