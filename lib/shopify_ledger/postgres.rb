@@ -152,21 +152,23 @@ module ShopifyLedger
       # statement. Workers and tools can wait; webhooks pass much shorter ones.
       def initialize(url, lock_timeout: 5000, statement_timeout: 60_000)
         Postgres.load_driver
+        @url = url
         @timeouts = { lock_timeout: lock_timeout, statement_timeout: statement_timeout }
         # A value named in the URL wins over ours.
         named = PG::Connection.conninfo_parse(url).filter_map { |option| option[:keyword].to_sym if option[:val] }
-        @connection = PG.connect(url, **NETWORK.except(*named))
-        @connection.type_map_for_results = PG::BasicTypeMapForResults.new(@connection)
-        configure
+        @network = NETWORK.except(*named)
+        connect
       end
 
-      # Lost, or reconnected without the settings below taking effect.
-      def broken? = @connection.status != PG::CONNECTION_OK || !@configured
+      # Lost, closed, or connected without the settings below taking effect.
+      def broken? = @connection.finished? || @connection.status != PG::CONNECTION_OK || !@configured
 
+      # Makes a new connection. The driver's own reset closes the old one for good
+      # when it fails, as it does while the server restarts, and every later try
+      # fails with it.
       def reset
-        @configured = false
-        @connection.reset
-        configure
+        close
+        connect
       end
 
       def execute(statement, parameters = [], &block)
@@ -178,7 +180,10 @@ module ShopifyLedger
       def get_first_row(statement, parameters = []) = execute(statement, parameters).first
       def get_first_value(statement, parameters = []) = get_first_row(statement, parameters)&.first
       def transaction(&block) = @connection.transaction { block.call(self) }
-      def close = @connection.close
+
+      def close
+        @connection.close unless @connection.finished?
+      end
 
       # Every command calls this, so a current schema is only read: DDL locks
       # tables even when there is nothing left to create.
@@ -215,6 +220,13 @@ module ShopifyLedger
           statements.each { |statement| @connection.exec(statement) }
           execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)", [step, Time.now.to_i])
         end
+      end
+
+      def connect
+        @configured = false
+        @connection = PG.connect(@url, **@network)
+        @connection.type_map_for_results = PG::BasicTypeMapForResults.new(@connection)
+        configure
       end
 
       def configure
