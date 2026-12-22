@@ -86,3 +86,13 @@ module ShopifyPostgresPort
     ShopifyFixture.stub(:run, redirected) { super }
   end
 end
+
+# A test class from ../shopify. Loading its file would also run its SQLite tests
+# a second time, so the class is dropped again unless something else loaded it.
+def port_source(file, class_name)
+  loaded = Object.const_defined?(class_name)
+  require_relative "../shopify/#{file}"
+  original = Object.const_get(class_name)
+  Minitest::Runnable.runnables.delete(original) unless loaded
+  original
+end

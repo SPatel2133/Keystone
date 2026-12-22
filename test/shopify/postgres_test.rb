@@ -14,6 +14,7 @@ class ShopifyPostgresTest < Minitest::Test
   include ShopifyFixture
 
   URL = ENV["SHOPIFY_LEDGER_POSTGRES_URL"]
+  ENV["PGAPPNAME"] ||= "keystone-test-#{Process.pid}"
 
   def setup
     skip "set SHOPIFY_LEDGER_POSTGRES_URL to run the PostgreSQL tests" unless URL
@@ -25,6 +26,14 @@ class ShopifyPostgresTest < Minitest::Test
 
   def teardown
     @db&.close
+  end
+
+  # Drops this test's connections from the server's side, and those of the
+  # processes it started, which inherit the name. Other test files run at the
+  # same time on the same database.
+  def cut_connections
+    @db.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity " \
+                "WHERE application_name = current_setting('application_name') AND pid <> pg_backend_pid()")
   end
 
   def order_gid(number) = "gid://shopify/Order/#{number}"
@@ -283,8 +292,7 @@ class ShopifyPostgresTest < Minitest::Test
       run.configure(max_attempts: 1)
       receive("sale", 1)
       during_fetch(run, 1) do
-        @db.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity " \
-                    "WHERE datname = current_database() AND pid <> pg_backend_pid()")
+        cut_connections
       end
       stdout, stderr, = worker(run, "--once")
       assert_equal({ "status" => "processed" }, JSON.parse(stdout), stderr)
@@ -761,8 +769,7 @@ class ShopifyPostgresTest < Minitest::Test
       ENV["SHOPIFY_LEDGER_INBOX"] = "postgres"
       run.with_endpoint do
         assert_equal 200, run.deliver("before")
-        @db.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity " \
-                    "WHERE datname = current_database() AND pid <> pg_backend_pid()")
+        cut_connections
         assert_equal 503, run.deliver("during"), "the delivery is not acknowledged, so Shopify retries it"
         assert_equal 200, run.deliver("during")
         assert_equal 200, run.deliver("after")
@@ -883,5 +890,3 @@ class ShopifyPostgresTest < Minitest::Test
     previous_http_setting ? ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = previous_http_setting : ENV.delete("SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK")
   end
 end
-
-require_relative "../support/shopify_postgres_ports"

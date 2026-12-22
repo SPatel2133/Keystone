@@ -1,20 +1,9 @@
+require "minitest/autorun"
 require "minitest/mock"
-require_relative "shopify_postgres_port"
+require_relative "../support/postgres_own_schema"
+require_relative "../support/shopify_postgres_port"
 
-# The SQLite tests, run against PostgreSQL. postgres_test.rb loads this, because
-# the two share one database and test files run at the same time.
-#
-# Loading a test file would also run
-# its SQLite tests a second time, so those classes are dropped again unless
-# something else had loaded them.
-def port_source(file, class_name)
-  loaded = Object.const_defined?(class_name)
-  require_relative "../shopify/#{file}"
-  original = Object.const_get(class_name)
-  Minitest::Runnable.runnables.delete(original) unless loaded
-  original
-end
-
+# The SQLite worker and group commit tests, run against PostgreSQL.
 ShopifyPostgresConcurrentWorkerTest = ShopifyPostgresPort.port(
   port_source("concurrent_worker_test", :ShopifyConcurrentWorkerTest)
 ) do
@@ -52,51 +41,6 @@ ShopifyPostgresDrainTest = ShopifyPostgresPort.port(
   except: %i[test_busy_payment_write_does_not_consume_an_attempt test_drain_stops_after_the_requested_outcome
              test_claim_of_a_dead_process_is_taken_over_but_a_live_claim_is_respected test_worker_rejects_bad_drain_arguments]
 )
-
-# The rest, without the tests that build SQLite objects in the test process or
-# depend on SQLite's file, locks, triggers or PID claims. postgres_test.rb covers
-# leases, crashes and lock waits for PostgreSQL.
-{
-  "operations_test" => [:ShopifyOperationsTest, []],
-  "operations_edge_test" => [:ShopifyOperationsEdgeTest, []],
-  "operations_race_test" => [:ShopifyOperationsRaceTest, %i[test_delivery_retry_refuses_a_row_that_became_processed_after_read]],
-  "ledger_test" => [:ShopifyLedgerTest, %i[test_before_commit test_after_commit test_webhook_write_lock_returns_retryable_error
-                                           test_worker_rolls_back_ledger_when_processing_flag_write_fails]],
-  "payment_domain_test" => [:ShopifyPaymentDomainTest, %i[test_stale_unknown_payment_event_read_does_not_overwrite_success
-                                                          test_rows_from_the_previous_schema_gain_presentment_money_without_changing_amounts]],
-  # The PostgreSQL status command takes several shops; see the override below.
-  "status_test" => [:ShopifyStatusTest, %i[test_status_surfaces_unreadable_totals_and_rejects_bad_arguments]],
-  "audit_test" => [:ShopifyAuditTest, []],
-  # The PostgreSQL status command takes several shops, so this usage check differs.
-  "fleet_test" => [:ShopifyFleetTest, %i[test_status_exposes_prometheus_counts_without_money]],
-  "recovery_regression_test" => [:ShopifyRecoveryRegressionTest, []],
-  "isolation_regression_test" => [:ShopifyCurrencyTest, []],
-  "webhook_identity_test" => [:WebhookIdentityTest, []],
-  "api_resilience_test" => [:ShopifyApiResilienceTest, []],
-  "resumable_reconciliation_test" => [:ShopifyResumableReconciliationTest, %i[test_final_page_progress_resumes_without_refetching_orders]]
-}.each do |file, (name, except)|
-  Object.const_set("ShopifyPostgres#{name.to_s.delete_prefix("Shopify")}Port",
-                   ShopifyPostgresPort.port(port_source(file, name), except: except))
-end
-
-class ShopifyPostgresStatusTestPort
-  def test_status_surfaces_unreadable_totals_and_rejects_an_unknown_shop
-    ShopifyFixture.run do |run|
-      assert_empty run.summary.fetch("totals")
-      run.read("INSERT INTO transactions (shop, transaction_id, order_id, currency, kind, amount) VALUES (?, ?, ?, ?, ?, ?)",
-               [ShopifyFixture::ALPHA, "gid://shopify/OrderTransaction/9", ShopifyFixture::ORDER, "CASH", "SALE", "1.00"])
-      shops, code = status(run, ShopifyFixture::ALPHA)
-      assert_equal 2, code
-      assert_match(/currency/, shops.first.fetch("totals_error"))
-      assert_equal 1, shops.first.fetch("transactions").fetch("unknown_source")
-
-      stdout, stderr, process = run.command("bin/shopify-status", "unknown.myshopify.com")
-      assert_equal 1, process.exitstatus
-      assert_empty stdout
-      assert_match(/ArgumentError/, stderr)
-    end
-  end
-end
 
 # The group commit tests, with the gate on the inbox's write instead of on the
 # SQLite file.

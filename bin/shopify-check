@@ -19,9 +19,10 @@ require "rbconfig"
 
 started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 bundle = File.expand_path("../lib/event_consumer/bundle", __dir__)
-# The slowest file goes first, so it does not run alone at the end.
+# The slowest files go first, so none runs alone at the end.
+slowest = %w[postgres_ledger_ports_test.rb postgres_test.rb postgres_worker_ports_test.rb model_test.rb]
 queue = Queue.new
-files.partition { |file| file.end_with?("model_test.rb") }.flatten.each { |file| queue << file }
+files.partition { |file| slowest.include?(File.basename(file)) }.flatten.each { |file| queue << file }
 queue.close
 lock = Mutex.new
 totals = Hash.new(0)
@@ -29,7 +30,7 @@ failed = []
 Array.new((Etc.nprocessors / 2).clamp(2, 6)) do
   Thread.new do
     while (file = queue.pop)
-      output, status = Open3.capture2e(RbConfig.ruby, "-r#{bundle}", "-rminitest/autorun", file)
+      output, status = Open3.capture2e({ "SHOPIFY_TEST_OWN_SCHEMA" => "1" }, RbConfig.ruby, "-r#{bundle}", "-rminitest/autorun", file)
       summary = output[/^\d+ runs, .*$/]
       lock.synchronize do
         summary&.scan(/(\d+) (\w+)/) { |count, name| totals[name] += count.to_i }
