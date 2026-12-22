@@ -8,9 +8,10 @@ require_relative "storage"
 module ShopifyLedger
   # Repairs missed webhooks by scanning orders updated in a fixed time window.
   #
-  # Each window is a durable reconciliation_runs row. After every fully applied
-  # page the run stores the next page cursor, so a failed or killed run resumes
-  # at the first unapplied page instead of rescanning the whole window. Resuming
+  # Each window is a durable reconciliation_runs row. A page's orders are fetched
+  # worker_concurrency at a time and recorded in one transaction with the next
+  # page cursor, so a failed or killed run resumes at the first unrecorded page
+  # instead of rescanning the whole window. Resuming
   # is safe: the upper bound is fixed, so an order updated after the failure
   # leaves this window and falls inside the next one (which starts OVERLAP
   # before this window's end).
@@ -19,6 +20,13 @@ module ShopifyLedger
     OVERLAP = 5 * 60
 
     Run = Struct.new(:id, :window_start, :window_end, :cursor, :pages, :resumed, keyword_init: true)
+
+    # One order's payment entries, or why there are none.
+    Fetched = Struct.new(:order_id, :entries, :error) do
+      # An order with unusable data is set aside. Any other error says nothing
+      # about the order, so its page has to be fetched again.
+      def failed? = !error.nil? && !error.is_a?(Admin::BadOrder) && !error.is_a?(Payments::Error)
+    end
 
     # Orders this run set aside because their data could not be recorded.
     attr_reader :parked_orders
@@ -162,54 +170,106 @@ module ShopifyLedger
           raise Admin::Error, "Admin API repeated a reconciliation page cursor"
         end
 
-        order_ids.each { |order_id| reconcile_order(admin, shop, order_id, source) }
+        orders = fetch_orders(admin, order_ids)
+        if (failed = orders.find(&:failed?))
+          # What did arrive is kept, but the page is not passed.
+          record(shop, source, orders.reject(&:failed?))
+          raise failed.error
+        end
 
         pages += 1
-        save_progress(run, pages, order_ids.size, next_cursor)
+        save_progress(run, shop, source, orders, pages, next_cursor)
         break unless next_cursor
 
         cursor = next_cursor
       end
     end
 
-    def reconcile_order(admin, shop, order_id, source)
-      entries = Payments.entries(admin.order_transactions(order_id))
-      @storage.connect do |db|
-        @storage.transaction(db) { Payments.apply(db, shop, order_id, entries, source: source) }
+    # Threads only talk to Shopify; the caller alone touches the database. After
+    # a failure no further order is started.
+    def fetch_orders(admin, order_ids)
+      queue = Queue.new
+      order_ids.each_with_index { |order_id, index| queue << [order_id, index] }
+      queue.close
+      orders = Array.new(order_ids.size)
+      threads = Array.new([@config.worker_concurrency, order_ids.size].min) do
+        Thread.new do
+          while (order_id, index = queue.pop)
+            orders[index] = fetch_order(admin, order_id)
+            queue.clear if orders[index].failed?
+          end
+        end
       end
-    rescue Admin::BadOrder, Payments::Error => error
-      set_aside(shop, order_id, source, error)
+      threads.each(&:join)
+      orders.compact
+    ensure
+      threads&.each(&:kill)
+    end
+
+    def fetch_order(admin, order_id)
+      Fetched.new(order_id, Payments.entries(admin.order_transactions(order_id)), nil)
+    rescue StandardError => error
+      Fetched.new(order_id, nil, error)
+    end
+
+    # Records a fully fetched page and the progress past it together. Pages only
+    # move forward, so a concurrent reconciler of the same window cannot move the
+    # saved cursor backwards.
+    def save_progress(run, shop, source, orders, pages, cursor)
+      record(shop, source, orders) do |db|
+        db.execute(<<~SQL, [pages, orders.size, cursor, Time.now.to_i, run.id, pages])
+          UPDATE reconciliation_runs SET pages = ?, orders = orders + ?, cursor = ?, updated_at = ?
+          WHERE id = ? AND pages < ? AND status <> 'completed'
+        SQL
+      end
+    end
+
+    def record(shop, source, orders)
+      parked = []
+      @storage.connect do |db|
+        @storage.transaction(db) do
+          orders.each do |order|
+            error = record_order(db, shop, source, order)
+            parked << [order.order_id, error] if error
+          end
+          yield db if block_given?
+        end
+      end
+      parked.each { |order_id, error| report_parked(shop, order_id, error) }
+    end
+
+    # Returns nil, or the error for which the order was set aside. The savepoint
+    # undoes that order alone, not the rest of its page.
+    def record_order(db, shop, source, order)
+      error = order.error
+      unless error
+        db.execute("SAVEPOINT reconciled_order")
+        begin
+          Payments.apply(db, shop, order.order_id, order.entries, source: source)
+        rescue Payments::Error => error
+          db.execute("ROLLBACK TO SAVEPOINT reconciled_order")
+        end
+        db.execute("RELEASE SAVEPOINT reconciled_order")
+      end
+      set_aside(db, shop, order.order_id, source, error) if error
+      error
     end
 
     # An order whose data cannot be recorded would fail every later run on the
     # same page, so nothing after it would ever be repaired. It becomes a parked
     # delivery instead: status flags it and an operator can retry it.
-    def set_aside(shop, order_id, source, error)
+    def set_aside(db, shop, order_id, source, error)
       now = Time.now.to_i
-      @storage.connect do |db|
-        @storage.transaction(db) do
-          db.execute(<<~SQL, [shop, "#{source}:#{order_id}", order_id, now, now, now, error.message])
-            INSERT INTO inbox (shop, webhook_id, topic, order_id, received_at, last_attempt_at, parked_at, last_error, attempts)
-            VALUES (?, ?, 'reconciliation', ?, ?, ?, ?, ?, 1)
-            ON CONFLICT (shop, webhook_id) DO NOTHING
-          SQL
-        end
-      end
-      @parked_orders += 1
-      Log.event("reconciliation_order_parked", shop: shop, order: order_id, error: "#{error.class}: #{error.message}")
+      db.execute(<<~SQL, [shop, "#{source}:#{order_id}", order_id, now, now, now, error.message])
+        INSERT INTO inbox (shop, webhook_id, topic, order_id, received_at, last_attempt_at, parked_at, last_error, attempts)
+        VALUES (?, ?, 'reconciliation', ?, ?, ?, ?, ?, 1)
+        ON CONFLICT (shop, webhook_id) DO NOTHING
+      SQL
     end
 
-    # Records a fully applied page. Pages only move forward, so a concurrent
-    # reconciler of the same window cannot move the saved cursor backwards.
-    def save_progress(run, pages, orders, cursor)
-      @storage.connect do |db|
-        @storage.transaction(db) do
-          db.execute(<<~SQL, [pages, orders, cursor, Time.now.to_i, run.id, pages])
-            UPDATE reconciliation_runs SET pages = ?, orders = orders + ?, cursor = ?, updated_at = ?
-            WHERE id = ? AND pages < ? AND status <> 'completed'
-          SQL
-        end
-      end
+    def report_parked(shop, order_id, error)
+      @parked_orders += 1
+      Log.event("reconciliation_order_parked", shop: shop, order: order_id, error: "#{error.class}: #{error.message}")
     end
 
     def record_failure(run, error)
