@@ -167,8 +167,11 @@ module ShopifyLedger
     # The caller closes this connection. Closing the last connection to a file
     # folds the write-ahead log back in, so a busy process keeps one open.
     def open
+      return open_read_only if File.exist?(@path) && !(File.writable?(@path) && File.writable?(File.dirname(@path)))
+
       db = SQLite3::Database.new(@path)
-      db.busy_timeout(@busy_timeout)
+      # Unlike busy_timeout, this lets Ruby's other threads run while it waits.
+      db.busy_handler_timeout = @busy_timeout
       prepare_schema(db) unless self.class.current?(db)
       self.class.make_durable(db)
       db
@@ -177,9 +180,35 @@ module ShopifyLedger
       raise
     end
 
+    # A backup on read-only storage, or a monitoring user without write access.
+    # Nothing is upgraded or switched, and any write raises.
+    def open_read_only
+      db = SQLite3::Database.new(@path, readonly: true)
+      db.busy_handler_timeout = @busy_timeout
+      raise ArgumentError, "incompatible Shopify ledger schema" unless self.class.catalog(db) == self.class.catalogs.last
+
+      db
+    rescue SQLite3::CantOpenException, SQLite3::ReadOnlyException
+      db&.close
+      raise ArgumentError, "this ledger is in a read-only folder and SQLite needs to write beside it; read a backup instead"
+    rescue StandardError
+      db&.close
+      raise
+    end
+    private :open_read_only
+
+    # The ledger was replaced while a process had it open, and the old file's
+    # write-ahead log is still beside the new one. SQLite would replay that log
+    # over whatever was restored.
+    class Replaced < StandardError
+      def initialize
+        super("the ledger file was replaced while in use; stop every process and use bin/shopify-restore")
+      end
+    end
+
     # Changes when another file is put at this path, such as a restored backup.
-    def identity
-      stat = File.stat(@path)
+    def identity(suffix = "")
+      stat = File.stat("#{@path}#{suffix}")
       [stat.dev, stat.ino]
     rescue Errno::ENOENT
       nil
@@ -217,7 +246,8 @@ module ShopifyLedger
     # The SQLite side of the store interface that Reconciliation and Status use;
     # Postgres::Store is the other side.
     Store = Struct.new(:path) do
-      def connect(&block) = Storage.new(path).connect(&block)
+      # Only webhooks need a fast answer; everything that uses a store can wait.
+      def connect(&block) = Storage.new(path, busy_timeout: 5000).connect(&block)
       def transaction(db, &block) = Storage.transaction(db, &block)
 
       # One read transaction, so every count in a report comes from one snapshot.

@@ -305,7 +305,9 @@ module ShopifyLedger
     # another worker already finished this delivery or an operator parked it.
     def apply(db, delivery, entries)
       id, shop, order_id = delivery.to_a
-      return unless db.get_first_value("SELECT 1 FROM inbox WHERE id = ? AND processed = 0 AND parked_at IS NULL", [id])
+      return unless db.get_first_value(<<~SQL, [id, shop, delivery.webhook_id])
+        SELECT 1 FROM inbox WHERE id = ? AND shop = ? AND webhook_id = ? AND processed = 0 AND parked_at IS NULL
+      SQL
 
       recorded = Payments.apply(db, shop, order_id, entries, source: "delivery:#{delivery.webhook_id}")
       now = Time.now.to_i
@@ -351,7 +353,15 @@ module ShopifyLedger
                          claimed_by = NULL, claimed_until = NULL
         WHERE id = ? AND processed = 0 AND parked_at IS NULL AND requeues = ?
       SQL
-      db.changes == 1 ? "retry" : nil
+      db.changes == 1 ? "retry" : release(db, delivery)
+    end
+
+    # Someone else changed the delivery during the fetch, such as an operator's
+    # retry. It must not stay claimed until the lease ends.
+    def release(db, delivery)
+      db.execute("UPDATE inbox SET claimed_by = NULL, claimed_until = NULL WHERE id = ? AND claimed_by = ? AND processed = 0",
+                 [delivery.id, Process.pid])
+      nil
     end
 
     # Returns "retry" or "parked", or nil when another worker changed the row first.
@@ -365,7 +375,7 @@ module ShopifyLedger
                          last_attempt_at = ?, parked_at = ?, claimed_by = NULL, claimed_until = NULL
         WHERE id = ? AND processed = 0 AND parked_at IS NULL AND attempts = ? AND requeues = ?
       SQL
-      return unless db.changes == 1
+      return release(db, delivery) unless db.changes == 1
 
       parked ? "parked" : "retry"
     end

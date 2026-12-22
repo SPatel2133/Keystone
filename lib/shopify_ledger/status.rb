@@ -9,6 +9,7 @@ module ShopifyLedger
   class Status
     PENDING_AGE_LIMIT = 15 * 60
     CHECKPOINT_AGE_LIMIT = 2 * 60 * 60
+    CLOCK_SKEW_LIMIT = 5 * 60
 
     def initialize(config, clock: -> { Time.now }, store: nil)
       @config = config
@@ -116,6 +117,7 @@ module ShopifyLedger
       {
         synced_through: checkpoint,
         checkpoint_age_seconds: checkpoint && [now - Time.iso8601(checkpoint).to_i, 0].max,
+        checkpoint_ahead_seconds: checkpoint && [Time.iso8601(checkpoint).to_i - now, 0].max,
         open_run: open && %i[id status window_start window_end pages orders attempts last_error].zip(open).to_h
                              .merge(updated_at: Time.at(open[8]).utc.iso8601),
         last_completed_run: last && %i[id window_start window_end pages orders attempts].zip(last).to_h
@@ -151,6 +153,8 @@ module ShopifyLedger
       checkpoint_age = reconciliation[:checkpoint_age_seconds]
       if checkpoint_age.nil?
         reasons << "reconciliation has never completed"
+      elsif reconciliation[:checkpoint_ahead_seconds] > CLOCK_SKEW_LIMIT
+        reasons << "reconciliation checkpoint is #{reconciliation[:checkpoint_ahead_seconds]}s in the future; check this machine's clock, then reconcile"
       elsif checkpoint_age > CHECKPOINT_AGE_LIMIT
         reasons << "reconciliation checkpoint is #{checkpoint_age}s old"
       end

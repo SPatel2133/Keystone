@@ -20,12 +20,16 @@ module ShopifyLedger
 
     Run = Struct.new(:id, :window_start, :window_end, :cursor, :pages, :resumed, keyword_init: true)
 
+    # Orders this run set aside because their data could not be recorded.
+    attr_reader :parked_orders
+
     # Runs, checkpoints and payments live in the shop's SQLite file by default,
     # or in Postgres::Store. The SQL here is valid in both.
     def initialize(config, clock: -> { Time.now }, store: nil)
       @config = config
       @clock = clock
       @store = store
+      @parked_orders = 0
     end
 
     # Returns the shop's checkpoint after finishing any interrupted window and
@@ -99,7 +103,7 @@ module ShopifyLedger
           SQL
           next build(resumable, resumed: true) if resumable
 
-          checkpoint = read_checkpoint(db, shop)
+          checkpoint = usable_checkpoint(db, shop, upper)
           next checkpoint if checkpoint && Time.iso8601(checkpoint) > upper
 
           lower = if checkpoint
@@ -158,12 +162,7 @@ module ShopifyLedger
           raise Admin::Error, "Admin API repeated a reconciliation page cursor"
         end
 
-        order_ids.each do |order_id|
-          entries = Payments.entries(admin.order_transactions(order_id))
-          @storage.connect do |db|
-            @storage.transaction(db) { Payments.apply(db, shop, order_id, entries, source: source) }
-          end
-        end
+        order_ids.each { |order_id| reconcile_order(admin, shop, order_id, source) }
 
         pages += 1
         save_progress(run, pages, order_ids.size, next_cursor)
@@ -171,6 +170,33 @@ module ShopifyLedger
 
         cursor = next_cursor
       end
+    end
+
+    def reconcile_order(admin, shop, order_id, source)
+      entries = Payments.entries(admin.order_transactions(order_id))
+      @storage.connect do |db|
+        @storage.transaction(db) { Payments.apply(db, shop, order_id, entries, source: source) }
+      end
+    rescue Admin::BadOrder, Payments::Error => error
+      set_aside(shop, order_id, source, error)
+    end
+
+    # An order whose data cannot be recorded would fail every later run on the
+    # same page, so nothing after it would ever be repaired. It becomes a parked
+    # delivery instead: status flags it and an operator can retry it.
+    def set_aside(shop, order_id, source, error)
+      now = Time.now.to_i
+      @storage.connect do |db|
+        @storage.transaction(db) do
+          db.execute(<<~SQL, [shop, "#{source}:#{order_id}", order_id, now, now, now, error.message])
+            INSERT INTO inbox (shop, webhook_id, topic, order_id, received_at, last_attempt_at, parked_at, last_error, attempts)
+            VALUES (?, ?, 'reconciliation', ?, ?, ?, ?, ?, 1)
+            ON CONFLICT (shop, webhook_id) DO NOTHING
+          SQL
+        end
+      end
+      @parked_orders += 1
+      Log.event("reconciliation_order_parked", shop: shop, order: order_id, error: "#{error.class}: #{error.message}")
     end
 
     # Records a fully applied page. Pages only move forward, so a concurrent
@@ -187,10 +213,11 @@ module ShopifyLedger
     end
 
     def record_failure(run, error)
-      # A saved cursor that fails on its very first reuse may have expired, so
-      # the next attempt rescans the window from the first page. Reapplying
-      # pages is idempotent by transaction identity.
-      restart = @first_request_of_resume
+      # A saved cursor that is refused on its very first reuse may have expired,
+      # so the next attempt rescans the window from the first page. An outage
+      # says nothing about the cursor. Reapplying pages is idempotent by
+      # transaction identity.
+      restart = @first_request_of_resume && !error.is_a?(Admin::Transient)
       @storage.connect do |db|
         @storage.transaction(db) do
           db.execute(<<~SQL, [error.message, Time.now.to_i, restart ? 1 : 0, run.pages, restart ? 1 : 0, run.pages, run.id])
@@ -207,6 +234,21 @@ module ShopifyLedger
       nil
     end
 
+    # A run made while this machine's clock was ahead leaves a checkpoint in the
+    # future. Trusting it would skip every window until that time arrives, so
+    # the scan restarts from the last window that had really ended.
+    def usable_checkpoint(db, shop, now)
+      checkpoint = read_checkpoint(db, shop)
+      return checkpoint unless checkpoint && future?(checkpoint, now)
+
+      Log.event("reconciliation_checkpoint_in_future", shop: shop, synced_through: checkpoint)
+      db.get_first_value(<<~SQL, [shop, now.iso8601])
+        SELECT MAX(window_end) FROM reconciliation_runs WHERE shop = ? AND status = 'completed' AND window_end <= ?
+      SQL
+    end
+
+    def future?(checkpoint, now) = Time.iso8601(checkpoint) > now + OVERLAP
+
     def read_checkpoint(db, shop)
       db.get_first_value("SELECT synced_through FROM checkpoints WHERE shop = ?", [shop])
     end
@@ -222,7 +264,7 @@ module ShopifyLedger
           current = read_checkpoint(db, shop)
           if current.nil?
             db.execute("INSERT INTO checkpoints (shop, synced_through) VALUES (?, ?)", [shop, upper])
-          elsif Time.iso8601(current) >= Time.iso8601(upper)
+          elsif Time.iso8601(current) >= Time.iso8601(upper) && !future?(current, @clock.call)
             next current
           else
             db.execute("UPDATE checkpoints SET synced_through = ? WHERE shop = ?", [upper, shop])

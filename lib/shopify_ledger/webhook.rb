@@ -71,6 +71,9 @@ module ShopifyLedger
     rescue SQLite3::BusyException, SQLite3::LockedException
       response["Retry-After"] = "1"
       respond(response, 503, "storage_busy")
+    rescue Storage::Replaced
+      response["Retry-After"] = "60"
+      respond(response, 503, "storage_replaced")
     rescue StandardError => error
       raise unless defined?(PG::Error) && error.is_a?(PG::Error)
 

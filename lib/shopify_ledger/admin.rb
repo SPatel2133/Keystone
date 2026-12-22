@@ -13,6 +13,8 @@ module ShopifyLedger
     TRANSACTION_ID = %r{\Agid://shopify/OrderTransaction/[1-9][0-9]*\z}.freeze
 
     class Error < StandardError; end
+    # Shopify answered, but this order's data cannot be used. Other orders can.
+    class BadOrder < Error; end
 
     ORDER_PAYMENTS = <<~GRAPHQL.freeze
       query OrderPayments($id: ID!) {
@@ -79,7 +81,7 @@ module ShopifyLedger
       data = request("OrderPayments", ORDER_PAYMENTS, id: order_id)
       order = data["order"]
       unless order.is_a?(Hash) && order["id"] == order_id
-        raise Error, "Admin API returned a missing or mismatched order"
+        raise BadOrder, "Admin API returned a missing or mismatched order"
       end
 
       transactions = order["transactions"]
@@ -87,13 +89,13 @@ module ShopifyLedger
       unless transactions.is_a?(Array) && count.is_a?(Hash) &&
              count["count"].is_a?(Integer) && count["count"] == transactions.length &&
              count["precision"] == "EXACT"
-        raise Error, "Admin API did not return a complete transaction list"
+        raise BadOrder, "Admin API did not return a complete transaction list"
       end
 
       ids = transactions.map { |row| row["id"] if row.is_a?(Hash) }
       unless ids.all? { |id| id.is_a?(String) && id.match?(TRANSACTION_ID) } &&
              ids.uniq.length == ids.length
-        raise Error, "Admin API returned missing, invalid or repeated transaction IDs"
+        raise BadOrder, "Admin API returned missing, invalid or repeated transaction IDs"
       end
 
       transactions

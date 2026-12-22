@@ -188,7 +188,8 @@ class ShopifyLedgerTest < Minitest::Test
     ShopifyFixture.run do |run|
       run.admin.page([])
       prior = run.reconcile.fetch("synced_through")
-      newer = (Time.iso8601(prior) + 3600).iso8601
+      # A concurrent run on this machine can only be slightly newer.
+      newer = (Time.iso8601(prior) + 60).iso8601
       page = { data: { orders: { nodes: [], pageInfo: { hasNextPage: false, endCursor: nil } } } }
       run.admin.arrange(ALPHA, "ReconcileOrders", nil, page) do |variables|
         # The worker has captured its upper bound and read the old checkpoint.

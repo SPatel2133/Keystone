@@ -211,6 +211,18 @@ class ShopifyConcurrentWorkerTest < Minitest::Test
     end
   end
 
+  def test_a_delivery_retried_by_an_operator_during_its_fetch_does_not_stay_claimed
+    ShopifyFixture.run do |run|
+      queue(run, ALPHA, [1])
+      run.admin.arrange(ALPHA, "OrderPayments", order(1), { errors: [{ message: "gone" }] }, code: 404) do
+        run.json("bin/shopify-deliveries", "retry", ALPHA, "w-1") if run.read("SELECT requeues FROM inbox") == [[0]]
+        run.admin.arrange(ALPHA, "OrderPayments", order(1), body(1))
+      end
+      assert_equal 1, run.json("bin/shopify-worker", "--drain").fetch("processed")
+      assert_equal [[1, nil, nil]], run.read("SELECT processed, claimed_by, claimed_until FROM inbox")
+    end
+  end
+
   def test_limit_counts_running_fetches_and_bad_settings_are_rejected
     ShopifyFixture.run do |run|
       run.configure(worker_concurrency: 8, worker_shop_concurrency: 8)

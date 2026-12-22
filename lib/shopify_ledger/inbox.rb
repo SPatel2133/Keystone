@@ -91,6 +91,8 @@ module ShopifyLedger
       return @storage.connect(&block) unless @keep_open
 
       if @db && @storage.identity != @identity
+        raise Storage::Replaced if @log && @storage.identity("-wal") == @log
+
         @db.close
         @db = nil
       end
@@ -98,7 +100,7 @@ module ShopifyLedger
         @db = @storage.open
         @identity = @storage.identity
       end
-      yield @db
+      yield(@db).tap { @log = @storage.identity("-wal") }
     end
 
     # A conflicting identity fails only its own request, not the group.
