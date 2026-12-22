@@ -1,4 +1,4 @@
-name: Verify event consumers
+name: Verify Keystone
 
 on:
   push:

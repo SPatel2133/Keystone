@@ -1,41 +1,69 @@
 # PostgreSQL backend
 
-How the PostgreSQL backend runs the same payment rules as SQLite for workers on several machines.
+SQLite keeps the whole ledger in one file on one machine. PostgreSQL runs the same
+rules for workers on several machines.
 
-`bin/shopify-pg-worker --once | --drain | reconcile SHOP | status [SHOP...] | summary SHOP | audit SHOP [--order GID] | deliveries list|retry ...`
-runs the same code against PostgreSQL as against SQLite: the payment rules
-(`Payments.apply`, `observe`, `review`), resumable reconciliation, the status
-report, audit, and delivery listing and retry. Everything except the payment
-rules goes through `Postgres::Store`. Reports read one
-`REPEATABLE READ READ ONLY` snapshot. It needs
-`SHOPIFY_LEDGER_POSTGRES_URL` and the optional gem group
-(`bundle config set --local with postgres && bundle install`).
+## Setting it up
 
-A worker claims the oldest eligible delivery in one statement:
-`UPDATE inbox SET claimed_by = ?, claimed_until = now + 60 WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING …`.
-The claim is a lease, not a PID, because a PID means nothing on another host.
-A worker that dies keeps its lease until it expires. The Admin fetch runs
-outside any transaction. Completion locks the inbox row (`FOR UPDATE`) and
-commits the payments together with every same-order delivery up to the
-pre-fetch fence.
+Install the optional driver with
+`bundle config set --local with postgres && bundle install`, then set
+`SHOPIFY_LEDGER_POSTGRES_URL`. Commands create or upgrade the tables themselves and
+record the version in `schema_migrations`. When nothing needs upgrading they only
+read it, so they never lock a busy table. An upgrade that cannot get its lock within
+2 s gives up and can be run again. Building a new index blocks writes on a large
+table, so restart all processes together, at a quiet time.
 
-`ruby benchmark/shopify_drain.rb ORDERS LATENCY_MS UPDATES postgres` measures
-PostgreSQL drains the same way as the SQLite drain benchmark.
+`SHOPIFY_LEDGER_INBOX=postgres bin/shopify-webhook` stores webhooks there. The URL
+alone never moves them, so the switch is always deliberate.
 
-`test/shopify/postgres_test.rb` runs when `SHOPIFY_LEDGER_POSTGRES_URL` is set,
-and CI provides a `postgres:16` service container. Four workers with different
-machine IDs drain 40 deliveries with exactly 40 Admin fetches. The tests also
-cover workers SIGKILLed before and after commit, and backoff then parking.
+```sh
+bin/shopify-pg-worker --drain            # add --limit N to cap outcomes
+bin/shopify-pg-worker --watch
+bin/shopify-pg-worker reconcile --all    # or one SHOP
+bin/shopify-pg-worker status --prometheus
+bin/shopify-pg-worker summary SHOP
+bin/shopify-pg-worker audit SHOP --order ORDER_GID
+bin/shopify-pg-worker deliveries list SHOP --state parked
+bin/shopify-pg-worker deliveries retry SHOP WEBHOOK_ID
+```
 
-`SHOPIFY_LEDGER_INBOX=postgres bin/shopify-webhook` stores deliveries in the
-same PostgreSQL inbox, still after HMAC verification and before the `200`.
-Requests share one connection behind a mutex. A redelivery with a different
-topic or order gets `409`, and a database error returns `503` with
-`Retry-After`. If the server drops the connection, that one delivery gets `503`
-and the connection is reset for the next one. The variable is separate from the URL, so a configured URL alone
-never moves ingest. Backup, maintenance and shop moves are SQLite-only. On
-PostgreSQL those jobs belong to the database's own tools: `pg_dump` takes one
-consistent snapshot while workers keep writing, `VACUUM` and autovacuum replace
-`bin/shopify-maintain`, and logical replication or a per-shop `COPY` would
-replace a file-to-file move. The project does not wrap them, because they are
-not tested here.
+## How it differs from SQLite
+
+- **Claims are leases.** A worker claims a delivery with
+  `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING …`. A
+  process ID means nothing on another machine, so the claim lasts as long as the
+  longest possible fetch (76 s with the default settings), measured on the
+  database's clock. A worker that is killed holds its claim until then. One that is
+  stopped hands it back.
+- **Each order is recorded in its own transaction,** which first locks that order's
+  deliveries in ID order. A batch holding several orders' payments could deadlock
+  with another worker.
+- **Shop turns and slot limits are per process.** Several workers together can run
+  more fetches for one shop than `worker_shop_concurrency`.
+- **Two workers can fetch the same order at once.** That wastes a request but cannot
+  count a payment twice.
+
+## When the database misbehaves
+
+- **Webhooks** that arrive together share one commit. A locked or stalled database
+  answers 503 within about 2 s instead of hanging, and Shopify sends the webhook
+  again. Every commit asks for `synchronous_commit = on`, whatever the server's
+  default.
+- **Workers** retry after a deadlock or a lost connection without using up an
+  attempt. Data PostgreSQL refuses does use one, so a bad delivery is eventually
+  parked and never blocks the rest. A drain stops after five database failures in a
+  row.
+- **Not covered:** a network that goes silent without closing the connection is only
+  noticed by TCP keepalives, and a commit waiting for a synchronous standby that is
+  down cannot be timed out.
+
+Backup, restore, maintenance and shop moves are SQLite-only. On PostgreSQL those jobs
+belong to its own tools: `pg_dump` takes one consistent snapshot while workers keep
+writing, and autovacuum replaces `bin/shopify-maintain`.
+
+## Tests
+
+`bin/shopify-check` also runs the PostgreSQL tests when
+`SHOPIFY_LEDGER_POSTGRES_URL` points at a disposable database. CI does this against
+PostgreSQL 16. Most of the SQLite tests run a second time against PostgreSQL, and
+`bin/shopify-fuzz --postgres` runs the same random operations there.
