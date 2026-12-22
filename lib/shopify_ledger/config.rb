@@ -15,8 +15,16 @@ module ShopifyLedger
 
     MAX_WORKER_CONCURRENCY = 64
 
+    # The webhook server's limits. An order payload grows by a few kilobytes per
+    # line item, so the body cap leaves room for orders with many hundreds.
+    # Shopify gives up after about 5 s, so a slower request is already lost.
+    DEFAULT_REQUEST_TIMEOUT = 5
+    DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024
+    DEFAULT_MAX_CONNECTIONS = 100
+
     attr_reader :database, :secret, :max_attempts, :api_attempts, :api_read_timeout, :path,
-                :worker_concurrency, :worker_shop_concurrency
+                :worker_concurrency, :worker_shop_concurrency,
+                :request_timeout, :max_body_bytes, :max_connections
 
     def self.load
       read(ENV.fetch("SHOPIFY_LEDGER_CONFIG"))
@@ -59,6 +67,9 @@ module ShopifyLedger
       unless @worker_shop_concurrency.is_a?(Integer) && @worker_shop_concurrency.between?(1, @worker_concurrency)
         raise ArgumentError, "worker_shop_concurrency must be an integer from 1 to worker_concurrency"
       end
+      @request_timeout = number(data, "request_timeout", DEFAULT_REQUEST_TIMEOUT, 0.1..60)
+      @max_body_bytes = integer(data, "max_body_bytes", DEFAULT_MAX_BODY_BYTES, 1024..(64 * 1024 * 1024))
+      @max_connections = integer(data, "max_connections", DEFAULT_MAX_CONNECTIONS, 1..1000)
       named = data.fetch("databases", {})
       unless named.is_a?(Hash) && named.all? { |name, path| name.is_a?(String) && path.is_a?(String) && !path.empty? }
         raise ArgumentError, "databases must map names to paths"
@@ -112,6 +123,20 @@ module ShopifyLedger
     end
 
     private
+
+    def number(data, key, default, range)
+      value = data.fetch(key, default)
+      return value if value.is_a?(Numeric) && range.cover?(value)
+
+      raise ArgumentError, "#{key} must be a number from #{range.min} to #{range.max}"
+    end
+
+    def integer(data, key, default, range)
+      value = data.fetch(key, default)
+      return value if value.is_a?(Integer) && range.cover?(value)
+
+      raise ArgumentError, "#{key} must be an integer from #{range.min} to #{range.max}"
+    end
 
     def required_string(data, key)
       value = data[key]
