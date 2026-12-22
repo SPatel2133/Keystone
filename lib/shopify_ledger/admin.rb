@@ -68,6 +68,57 @@ module ShopifyLedger
     class ResponseTooLarge < StandardError; end
     private_constant :ResponseTooLarge
 
+    # What using a connection raises when the other end has already closed it.
+    CLOSED = [IOError, Errno::ECONNRESET, Errno::ECONNABORTED, Errno::EPIPE, OpenSSL::SSL::SSLError,
+              Net::HTTPBadResponse].freeze
+    private_constant :CLOSED
+
+    # Opening a connection costs two round trips before a request can be sent,
+    # so one whose reply was read to the end is kept for the next request. A
+    # connection is out of the pool while a thread uses it, and the pool belongs
+    # to the process, so it outlives the short-lived fetch threads.
+    module Connections
+      # As many as one worker can have fetches in flight.
+      LIMIT = Config::MAX_WORKER_CONCURRENCY
+      # Net::HTTP reconnects rather than send on one that has been idle longer.
+      KEEP_ALIVE = 10
+
+      @idle = {}
+      @lock = Mutex.new
+
+      class << self
+        def take(endpoint) = @lock.synchronize { @idle[key(endpoint)]&.pop }
+
+        def keep(endpoint, http)
+          kept = @lock.synchronize do
+            idle = (@idle[key(endpoint)] ||= [])
+            idle.size < LIMIT && idle.push(http)
+          end
+          close(http) unless kept
+        end
+
+        def open(endpoint)
+          http = Net::HTTP.new(endpoint.hostname, endpoint.port, nil)
+          http.use_ssl = endpoint.scheme == "https"
+          http.open_timeout = OPEN_TIMEOUT
+          http.write_timeout = WRITE_TIMEOUT
+          http.keep_alive_timeout = KEEP_ALIVE
+          http
+        end
+
+        def close(http)
+          http.finish if http.started?
+        rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+          nil # Already broken.
+        end
+
+        private
+
+        # A forked process must not write to its parent's sockets.
+        def key(endpoint) = [Process.pid, endpoint.scheme, endpoint.hostname, endpoint.port]
+      end
+    end
+
     def self.delay(attempt, retry_after = nil)
       requested = retry_after || BASE_DELAY * (2**(attempt - 1))
       requested.clamp(0, MAX_DELAY)
@@ -152,17 +203,11 @@ module ShopifyLedger
     end
 
     def request_once(operation, query, variables)
-      http = Net::HTTP.new(@endpoint.hostname, @endpoint.port, nil)
-      http.use_ssl = @endpoint.scheme == "https"
-      http.open_timeout = OPEN_TIMEOUT
-      http.read_timeout = @read_timeout
-      http.write_timeout = WRITE_TIMEOUT
-
       post = Net::HTTP::Post.new(@endpoint.request_uri)
       post["Content-Type"] = "application/json"
       post["X-Shopify-Access-Token"] = @token
       post.body = JSON.generate(query: query, operationName: operation, variables: variables)
-      response, raw = receive(http, post)
+      response, raw = receive(post)
 
       unless response.is_a?(Net::HTTPSuccess)
         message = "Admin API returned HTTP #{response.code}"
@@ -205,20 +250,40 @@ module ShopifyLedger
     # The socket timeouts limit each read, so a reply dripped a byte at a time
     # would never end. The whole request gets their sum, which is what a
     # worker's claim on a delivery assumes one request can take.
-    def receive(http, post)
-      raw = String.new(encoding: Encoding::BINARY)
-      response = Timeout.timeout(OPEN_TIMEOUT + WRITE_TIMEOUT + @read_timeout) do
-        http.start do
-          http.request(post) do |reply|
-            reply.read_body do |chunk|
-              raise ResponseTooLarge if raw.bytesize + chunk.bytesize > @max_response_bytes
+    def receive(post)
+      Timeout.timeout(OPEN_TIMEOUT + WRITE_TIMEOUT + @read_timeout) do
+        kept = Connections.take(@endpoint)
+        (kept && exchange(kept, post, kept: true)) || exchange(Connections.open(@endpoint), post)
+      end
+    end
 
-              raw << chunk
-            end
-          end
+    # Sends on one connection and returns [response, body], keeping it only when
+    # the reply succeeded and was read to its end. Returns nil if a kept
+    # connection had been closed before any reply: that says nothing about this
+    # request, and every query is read-only, so it is simply sent again.
+    def exchange(http, post, kept: false)
+      raw = String.new(encoding: Encoding::BINARY)
+      replied = complete = false
+      http.read_timeout = @read_timeout
+      http.start unless http.started?
+      response = http.request(post) do |reply|
+        replied = true
+        # Net::HTTP would otherwise pass off a reply cut short as a whole one.
+        reply.ignore_eof = false
+        reply.read_body do |chunk|
+          raise ResponseTooLarge if raw.bytesize + chunk.bytesize > @max_response_bytes
+
+          raw << chunk
         end
       end
+      complete = response.is_a?(Net::HTTPSuccess)
       [response, raw]
+    rescue *CLOSED
+      raise unless kept && !replied
+
+      nil
+    ensure
+      complete ? Connections.keep(@endpoint, http) : Connections.close(http)
     end
 
     # Shopify meters GraphQL by query cost from a leaky bucket and reports it in
