@@ -40,10 +40,12 @@ module ShopifyLedger
 
       handler = new(Config.load, after_commit: after_commit)
       config = handler.config
+      signals = Thread::Queue.new
+      %w[INT TERM].each { |signal| Signal.trap(signal) { signals << signal } }
       server = Server.new(handler, port: port, request_timeout: config.request_timeout,
                                    max_connections: config.max_connections,
+                                   shutdown_timeout: config.shutdown_timeout, stop_on: signals,
                                    on_start: -> { puts "READY #{server.port}" })
-      %w[INT TERM].each { |signal| Signal.trap(signal) { server.shutdown } }
       Log.write_in_background!
       server.start
     ensure

@@ -17,10 +17,15 @@ module ShopifyLedger
       def <<(text) = Log.event("server_error", detail: text.to_s.strip)
     end
 
-    def initialize(handler, port:, request_timeout:, max_connections:, on_start:)
+    # The server stops when something is pushed to the stop_on queue, which is
+    # safe to do from a signal handler.
+    def initialize(handler, port:, request_timeout:, max_connections:, shutdown_timeout:, stop_on:, on_start:)
       super(BindAddress: "127.0.0.1", Port: port, AccessLog: [], ServerSoftware: "shopify-ledger",
             Logger: WEBrick::Log.new(Messages.new, WEBrick::Log::ERROR),
-            RequestTimeout: request_timeout, MaxClients: max_connections, StartCallback: on_start)
+            RequestTimeout: request_timeout, MaxClients: max_connections,
+            StartCallback: -> { listen_for_stop(stop_on, on_start) })
+      @shutdown_timeout = shutdown_timeout
+      @late = []
       @handler = handler
       @deadlines = Deadlines.new
       @metrics = handler.metrics
@@ -28,6 +33,12 @@ module ShopifyLedger
     end
 
     def port = listeners.fetch(0).addr.fetch(1)
+
+    # Returns once every request received before the stop has been answered.
+    def start
+      super
+      @late.each(&:join)
+    end
 
     # WEBrick calls this on a new thread for each connection.
     def run(socket)
@@ -47,11 +58,59 @@ module ShopifyLedger
 
     def request_timeout = @config[:RequestTimeout]
 
+    def listen_for_stop(stop_on, on_start)
+      Thread.new do
+        stop_on.pop
+        stop_gracefully
+      end
+      on_start.call
+    end
+
+    # Requests still arriving get most of the time there is; a client that has
+    # not finished by then is told so, and the process exits regardless.
+    def stop_gracefully
+      @stopping = true
+      Thread.new do
+        sleep @shutdown_timeout
+        force_exit
+      end
+      @deadlines.cap(receive: @shutdown_timeout * 0.6, send: @shutdown_timeout * 0.8)
+      Log.event("server_stopping", connections: @deadlines.size)
+      shutdown
+    end
+
+    def force_exit
+      Log.event("server_stop_forced", connections: @deadlines.size)
+      Log.flush(0.5)
+      exit!(1)
+    end
+
+    # Connections the system accepted but WEBrick had not yet taken carry
+    # requests already received too, so they are served before the port closes.
+    def cleanup_listener
+      @listeners.each do |listener|
+        while @late.size < @config[:MaxClients] && (socket = accept_client(listener))
+          @late << serve_late(socket)
+        end
+      end
+      super
+    end
+
+    # Not start_thread, which would wait for one of WEBrick's connection slots.
+    def serve_late(socket)
+      Thread.new do
+        run(socket)
+      ensure
+        socket.close
+      end
+    end
+
     # Waits for the first byte of a request, for at most the request timeout.
     def request_waiting?(socket)
       limit = Deadlines.now + request_timeout
-      until socket.to_io.wait_readable(0.25)
-        return false if @status != :Running || Deadlines.now >= limit
+      # Bytes already here are served even while stopping, so they come first.
+      until socket.to_io.wait_readable(0.1)
+        return false if @stopping || Deadlines.now >= limit
       end
       !socket.eof?
     end
@@ -65,7 +124,7 @@ module ShopifyLedger
       connection.receive_within(request_timeout) if connection.at.nil?
       return false unless answer(socket, request, response, notes, connection)
 
-      response.keep_alive = false unless request.keep_alive? && @status == :Running
+      response.keep_alive = false unless request.keep_alive? && !@stopping
       connection.send_within(request_timeout)
       response.send_response(socket)
       connection.rest

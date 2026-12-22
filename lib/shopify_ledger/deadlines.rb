@@ -11,9 +11,10 @@ module ShopifyLedger
     class Connection
       attr_reader :socket, :at, :how
 
-      def initialize(socket, lock)
+      def initialize(socket, lock, latest)
         @socket = socket
         @lock = lock
+        @latest = latest
       end
 
       # Only reading is shut down, so a late request can still be told why.
@@ -24,6 +25,11 @@ module ShopifyLedger
 
       def rest = @lock.synchronize { @at = nil }
       def expired? = @lock.synchronize { @expired == true }
+
+      # The caller holds the lock.
+      def cap(latest)
+        @at = [@at, latest[@how]].min if @at
+      end
 
       # Only the sweeper calls this, holding the lock.
       def expire_if_due(now)
@@ -41,7 +47,7 @@ module ShopifyLedger
       def limit(seconds, how)
         @lock.synchronize do
           @how = how
-          @at = Deadlines.now + seconds
+          @at = [Deadlines.now + seconds, @latest[how]].compact.min
         end
       end
     end
@@ -51,17 +57,30 @@ module ShopifyLedger
     def initialize
       @lock = Mutex.new
       @connections = {}.compare_by_identity
+      # No deadline of either kind may be later than these.
+      @latest = {}
     end
 
     def add(socket)
       @lock.synchronize do
         @sweeper ||= Thread.new { sweep }
-        @connections[socket] = Connection.new(socket, @lock)
+        @connections[socket] = Connection.new(socket, @lock, @latest)
       end
     end
 
     def remove(connection) = @lock.synchronize { @connections.delete(connection.socket) }
     def size = @lock.synchronize { @connections.size }
+
+    # For shutdown: every read, including those already waiting, ends within
+    # receive seconds, and every response is sent within send seconds.
+    def cap(receive:, send:)
+      @lock.synchronize do
+        now = Deadlines.now
+        @latest[Socket::SHUT_RD] = now + receive
+        @latest[Socket::SHUT_RDWR] = now + send
+        @connections.each_value { |connection| connection.cap(@latest) }
+      end
+    end
 
     private
 

@@ -66,7 +66,8 @@ class ShopifyWebhookObservabilityTest < Minitest::Test
       assert_equal 401, deliver(run, server, "forged", signature: "c2lnbmF0dXJl")
       assert_equal 403, deliver(run, server, "stranger", shop: "intruder.myshopify.com")
       assert_equal "404", server.get("/nowhere?token=abc").code
-      text, events = server.log
+      text, logged = server.log
+      events = logged.select { |event| event["event"] == "webhook_response" }
 
       assert_equal [[200, "stored", ALPHA, "first"], [200, "duplicate", ALPHA, "first"],
                     [401, "invalid_signature", ALPHA, "forged"], [403, "unconfigured_shop", nil, "stranger"],

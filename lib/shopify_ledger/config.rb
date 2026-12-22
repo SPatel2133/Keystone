@@ -21,13 +21,14 @@ module ShopifyLedger
     DEFAULT_REQUEST_TIMEOUT = 5
     DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024
     DEFAULT_MAX_CONNECTIONS = 100
+    DEFAULT_SHUTDOWN_TIMEOUT = 10
 
     # The current client secret plus the ones it is replacing.
     MAX_SECRETS = 3
 
     attr_reader :database, :secrets, :max_attempts, :api_attempts, :api_read_timeout, :path,
                 :worker_concurrency, :worker_shop_concurrency,
-                :request_timeout, :max_body_bytes, :max_connections
+                :request_timeout, :max_body_bytes, :max_connections, :shutdown_timeout
 
     def self.load
       read(ENV.fetch("SHOPIFY_LEDGER_CONFIG"))
@@ -73,6 +74,7 @@ module ShopifyLedger
       @request_timeout = number(data, "request_timeout", DEFAULT_REQUEST_TIMEOUT, 0.1..60)
       @max_body_bytes = integer(data, "max_body_bytes", DEFAULT_MAX_BODY_BYTES, 1024..(64 * 1024 * 1024))
       @max_connections = integer(data, "max_connections", DEFAULT_MAX_CONNECTIONS, 1..1000)
+      @shutdown_timeout = number(data, "shutdown_timeout", DEFAULT_SHUTDOWN_TIMEOUT, 1..60)
       named = data.fetch("databases", {})
       unless named.is_a?(Hash) && named.all? { |name, path| name.is_a?(String) && path.is_a?(String) && !path.empty? }
         raise ArgumentError, "databases must map names to paths"
