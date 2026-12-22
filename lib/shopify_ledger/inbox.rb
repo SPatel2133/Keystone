@@ -19,9 +19,11 @@ module ShopifyLedger
     Entry = Struct.new(:row, :done, :inserted, :error)
 
     # With keep_open, one connection serves every group until the file changes.
-    def initialize(storage, keep_open: false)
+    # on_group is told how many deliveries each successful commit stored.
+    def initialize(storage, keep_open: false, on_group: nil)
       @storage = storage
       @keep_open = keep_open
+      @on_group = on_group
       @mutex = Mutex.new
       @finished = ConditionVariable.new
       @pending = []
@@ -72,6 +74,7 @@ module ShopifyLedger
         Storage.transaction(db) { batch.each { |entry| store(db, entry) } }
       end
       failure = nil
+      @on_group&.call(batch.size)
     rescue StandardError => error
       failure = error
     ensure
