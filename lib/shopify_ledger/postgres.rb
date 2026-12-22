@@ -242,15 +242,9 @@ module ShopifyLedger
         yield(@db)
       end
 
-      # Data PostgreSQL refuses is reported as bad payment data, so
-      # reconciliation parks that order and goes on with the rest.
-      def transaction(db)
-        db.transaction { yield }
-      rescue PG::Error, ArgumentError => error
-        raise unless Postgres.data_error?(error)
-
-        raise Payments::Error, "PostgreSQL refused to record this: #{error.message.scrub}"
-      end
+      def transaction(db) = db.transaction { yield }
+      # Reconciliation parks an order whose data is refused and goes on with the rest.
+      def data_error?(error) = Postgres.data_error?(error)
 
       # An operator's retry frees a claim whose worker may have died, so the
       # delivery need not wait for the lease to end.

@@ -246,7 +246,9 @@ module ShopifyLedger
         db.execute("SAVEPOINT reconciled_order")
         begin
           Payments.apply(db, shop, order.order_id, order.entries, source: source)
-        rescue Payments::Error => error
+        rescue StandardError => error
+          raise unless error.is_a?(Payments::Error) || @storage.data_error?(error)
+
           db.execute("ROLLBACK TO SAVEPOINT reconciled_order")
         end
         db.execute("RELEASE SAVEPOINT reconciled_order")
@@ -260,7 +262,7 @@ module ShopifyLedger
     # delivery instead: status flags it and an operator can retry it.
     def set_aside(db, shop, order_id, source, error)
       now = Time.now.to_i
-      db.execute(<<~SQL, [shop, "#{source}:#{order_id}", order_id, now, now, now, error.message])
+      db.execute(<<~SQL, [shop, "#{source}:#{order_id}", order_id, now, now, now, error.message.scrub.delete("\u0000")])
         INSERT INTO inbox (shop, webhook_id, topic, order_id, received_at, last_attempt_at, parked_at, last_error, attempts)
         VALUES (?, ?, 'reconciliation', ?, ?, ?, ?, ?, 1)
         ON CONFLICT (shop, webhook_id) DO NOTHING
@@ -289,8 +291,9 @@ module ShopifyLedger
           SQL
         end
       end
-    rescue SQLite3::Exception
-      # The open run stays 'running' and is resumed by the next attempt.
+    rescue StandardError
+      # The open run stays 'running' and is resumed by the next attempt. The
+      # caller raises the error that made the run fail.
       nil
     end
 

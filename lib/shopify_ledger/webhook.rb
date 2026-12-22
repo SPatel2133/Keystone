@@ -27,7 +27,7 @@ module ShopifyLedger
       if ENV["SHOPIFY_LEDGER_INBOX"] == "postgres"
         require_relative "postgres"
         postgres_url = ENV.fetch("SHOPIFY_LEDGER_POSTGRES_URL")
-        @postgres = Postgres::Inbox.new(postgres_url)
+        @postgres = Postgres::Inbox.new(postgres_url, on_group: ->(size) { @metrics.group(size) })
       end
       @health = Health.new(config, postgres_url: postgres_url)
       @after_commit = after_commit

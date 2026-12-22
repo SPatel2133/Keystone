@@ -251,6 +251,8 @@ module ShopifyLedger
       # Only webhooks need a fast answer; everything that uses a store can wait.
       def connect(&block) = Storage.new(path, busy_timeout: 5000).connect(&block)
       def transaction(db, &block) = Storage.transaction(db, &block)
+      # Whether SQLite refused the data itself, not the moment.
+      def data_error?(error) = error.is_a?(SQLite3::ConstraintException)
 
       # One read transaction, so every count in a report comes from one snapshot.
       def read(db)

@@ -186,5 +186,21 @@ class ShopifyPostgresParallelReconciliationTest < Minitest::Test
 
   def store(_run) = ShopifyLedger::Postgres::Store.new(@db)
 
+  # PostgreSQL cannot store a NUL byte, which the driver reports as an
+  # ArgumentError. That is this order's fault, not the run's.
+  def test_an_order_the_database_refuses_leaves_the_rest_of_its_page
+    ShopifyFixture.run do |run|
+      run.admin.page([1, 2, 3].map { |number| gid(number) })
+      [1, 3].each { |number| arrange(run, number) }
+      arrange(run, 2, [ShopifyFixture.transaction("gid://shopify/OrderTransaction/2", "SALE", "1.00", parent: "bad\u0000parent")])
+      reconciler = reconciliation(run)
+      reconciler.run(ALPHA)
+      assert_equal [1, 3], recorded(run)
+      assert_equal 1, reconciler.parked_orders
+      assert_equal [["completed", 1, 3, nil]], progress(run)
+      assert_equal [[gid(2)]], rows(run, "SELECT order_id FROM inbox WHERE parked_at IS NOT NULL")
+    end
+  end
+
   def rows(_run, sql) = @observing.synchronize { @observer.execute(sql) }
 end
