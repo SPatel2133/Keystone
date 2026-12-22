@@ -23,6 +23,8 @@ module ShopifyLedger
             RequestTimeout: request_timeout, MaxClients: max_connections, StartCallback: on_start)
       @handler = handler
       @deadlines = Deadlines.new
+      @metrics = handler.metrics
+      @metrics.connections = -> { @deadlines.size }
     end
 
     def port = listeners.fetch(0).addr.fetch(1)
@@ -56,6 +58,7 @@ module ShopifyLedger
 
     # Returns whether the connection can carry another request.
     def exchange(socket, connection)
+      @metrics.started
       request = WEBrick::HTTPRequest.new(@config)
       response = WEBrick::HTTPResponse.new(@config)
       notes = { started: Deadlines.now }
@@ -66,7 +69,20 @@ module ShopifyLedger
       connection.send_within(request_timeout)
       response.send_response(socket)
       connection.rest
+      record(response.status, notes)
       response.keep_alive?
+    ensure
+      @metrics.finished
+    end
+
+    # One line and one count for every response, however the request went.
+    def record(status, notes)
+      seconds = Deadlines.now - notes[:started]
+      route = notes.fetch(:route, "unparsed")
+      @metrics.response(route: route, status: status, reason: notes[:reason], shop: notes[:shop])
+      @metrics.acknowledged(seconds) if route == "webhooks"
+      Log.event("webhook_response", status: status, reason: notes[:reason], route: route,
+                                    ms: (seconds * 1000).round(1), **notes.slice(:shop, :webhook_id, :error))
     end
 
     # False when there is nothing to answer.
