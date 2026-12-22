@@ -18,19 +18,8 @@ timeout = 1
 
 pg = nil
 if backend == "postgres"
-  require_relative "../lib/shopify_ledger/postgres"
-  base_url = ENV.fetch("SHOPIFY_LEDGER_POSTGRES_URL")
-  schema = ShopifyLedger::Postgres.scratch_schema_name
-  plain = ShopifyLedger::Postgres::Database.new(base_url)
-  plain.execute("CREATE SCHEMA #{schema}")
-  ENV["SHOPIFY_LEDGER_POSTGRES_URL"] = ShopifyLedger::Postgres.scratch_url(base_url, schema)
-  at_exit do
-    pg&.close
-    plain.execute("DROP SCHEMA IF EXISTS #{schema} CASCADE")
-    plain.close
-  end
-  require_relative "../test/support/shopify_postgres_port"
-  pg = ShopifyLedger::Postgres::Database.new(ENV.fetch("SHOPIFY_LEDGER_POSTGRES_URL")).migrate
+  require_relative "postgres_scratch"
+  pg = postgres_scratch
 end
 
 result = ShopifyFixture.run do |run|

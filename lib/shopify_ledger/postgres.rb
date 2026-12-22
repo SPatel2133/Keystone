@@ -250,27 +250,66 @@ module ShopifyLedger
       false
     end
 
-    # Webhook ingest into PostgreSQL. WEBrick serves requests on threads and a
-    # PG connection is not thread-safe, so requests share one connection in turn.
-    class Inbox
+    # Stores the rows that are new, in one statement and so one commit, and
+    # returns their [shop, webhook_id]. Sorting means two servers given the same
+    # deliveries lock them in the same order, so they cannot deadlock. Of two
+    # rows with one key, the earlier stays first.
+    def self.receive_group(db, rows)
+      now = Time.now.to_i
+      sorted = rows.sort_by.with_index { |row, index| [row[0], row[1], index] }
+      values = (["(?, ?, ?, ?, ?)"] * rows.size).join(", ")
+      db.execute(<<~SQL, sorted.flat_map { |row| [*row, now] })
+        INSERT INTO inbox (shop, webhook_id, topic, order_id, received_at) VALUES #{values}
+        ON CONFLICT (shop, webhook_id) DO NOTHING RETURNING shop, webhook_id
+      SQL
+    end
+
+    # Webhook ingest into PostgreSQL, with Inbox's group commit: requests that
+    # arrive during a commit are stored by the next one. Only the committing
+    # request uses the connection, because a PG connection is not thread-safe.
+    class Inbox < ShopifyLedger::Inbox
       # Shopify gives up after 5 s. A locked or stalled database answers 503
       # well before that, and the delivery is sent again.
       LOCK_TIMEOUT_MS = 1000
       STATEMENT_TIMEOUT_MS = 2000
 
-      def initialize(url)
+      def initialize(url, on_group: nil)
+        super(nil, on_group: on_group)
         Database.new(url).tap(&:migrate).close
         @db = Database.new(url, lock_timeout: LOCK_TIMEOUT_MS, statement_timeout: STATEMENT_TIMEOUT_MS)
-        @mutex = Mutex.new
       end
 
-      def receive(shop:, webhook_id:, topic:, order_id:, after_commit: nil)
-        inserted = @mutex.synchronize do
-          @db.reset if @db.broken?
-          Postgres.receive(@db, shop: shop, webhook_id: webhook_id, topic: topic, order_id: order_id)
+      def close = @db.close
+
+      private
+
+      # The pg gem lets other threads run while it waits for the server, so a
+      # group forms during each commit without pausing to collect one.
+      def gather = nil
+
+      def write(batch)
+        @db.reset if @db.broken?
+        inserted = Postgres.receive_group(@db, batch.map(&:row))
+        batch.each do |entry|
+          entry.inserted = !inserted.delete(entry.row.first(2)).nil?
+          compare(entry) unless entry.inserted
         end
-        after_commit&.call if inserted
-        inserted
+      rescue PG::DataException, PG::IntegrityConstraintViolation, ArgumentError
+        # One row PostgreSQL cannot store rejects the statement for all of them.
+        batch.each { |entry| write_alone(entry) }
+      end
+
+      def compare(entry)
+        original = @db.get_first_row("SELECT topic, order_id FROM inbox WHERE shop = ? AND webhook_id = ?",
+                                     entry.row.first(2))
+        entry.error = IdentityConflict.new unless original == entry.row.last(2)
+      end
+
+      def write_alone(entry)
+        shop, webhook_id, topic, order_id = entry.row
+        entry.inserted = Postgres.receive(@db, shop: shop, webhook_id: webhook_id, topic: topic, order_id: order_id)
+      rescue PG::DataException, PG::IntegrityConstraintViolation, ArgumentError, IdentityConflict => error
+        entry.error = error
       end
     end
   end

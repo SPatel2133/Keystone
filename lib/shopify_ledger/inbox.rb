@@ -70,9 +70,7 @@ module ShopifyLedger
       failure = RuntimeError.new("commit interrupted")
       gather
       batch = @mutex.synchronize { @pending.shift(MAX_BATCH) }
-      connect do |db|
-        Storage.transaction(db) { batch.each { |entry| store(db, entry) } }
-      end
+      write(batch)
       failure = nil
       @on_group&.call(batch.size)
     rescue StandardError => error
@@ -86,6 +84,13 @@ module ShopifyLedger
         end
         @committing = false
         @finished.broadcast
+      end
+    end
+
+    # Stores one group in a single commit. Postgres::Inbox replaces this.
+    def write(batch)
+      connect do |db|
+        Storage.transaction(db) { batch.each { |entry| store(db, entry) } }
       end
     end
 
