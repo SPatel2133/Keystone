@@ -215,7 +215,7 @@ After the fixes, the same run had 0 failures in 27 s.
 
 ## Fresh-clone run of the hardening branch
 
-`~/sprint/final.sh` was run against a fresh clone of `devin/1795087967-shopify-hardening` (3f5bb2d) in a path that contains a space. It ran `bin/check`, `bin/shopify-check` (with the PostgreSQL tests skipped, since no URL was set), repeated race tests, `bin/setup`, every demo (including the new ops-demo step 9), the whiteboard, both benchmark modes, both evidence commands, and the drain and ingest benchmarks. Afterwards the caller's ledger SHA was unchanged, and the script exited with `FINAL_EXIT=0`.
+A script was run against a fresh clone of `devin/1795087967-shopify-hardening` (3f5bb2d) in a path that contains a space. It ran `bin/check`, `bin/shopify-check` (with the PostgreSQL tests skipped, since no URL was set), repeated race tests, `bin/setup`, every demo (including the new ops-demo step 9), the whiteboard, both benchmark modes, both evidence commands, and the drain and ingest benchmarks. Afterwards the caller's ledger SHA was unchanged, and the script exited with `FINAL_EXIT=0`.
 
 The first attempt failed in `bin/shopify-demo --evidence`, with `Errno::EISDIR` on the new `test/support/shopify_fuzz/` directory. The evidence digest now covers nested source files and skips directories, and CI now runs that command too.
 
@@ -313,7 +313,7 @@ shasum -a 256 -c "$scratch/caller.sha"
 - Five focused contention runs passed (1 test / 8 assertions each). Every reservation forced five real busy receipts with no partial write. Default randomized seeds passed 1 / 129; seeds 1–10 passed 1 / 430. Maintenance passed 4 / 38. These focused counts repeat coverage included in the integrated suites.
 - `bin/demo`, `bin/inventory-demo`, `bin/shopify-demo`, `test/whiteboard`, both evidence commands, and both benchmark modes passed. A real scratch caller ledger seeded with `1:+99` had the same SHA-256 before and after. The demo and benchmark commands also completed from a caller directory with spaces in the checkout path.
 - **Harness defect during development.** `bin/check -n /concurrent_delivery/` initially produced EACCES instead of a receipt when the executable path contained a space. Passing an explicit executable/argv pair to Open3 fixed invocation. The five repeated checks above passed.
-- **Deliberate transaction failure.** `test/whiteboard` creates its own broken project copy. Its rollback assertion expected rows 1 and 3 but observed 1, 2 and 3 with checkpoint `(1,"5")`. Replay returned duplicate with balance 5. The intact executable passed the identical assertion; replay was accepted with balance 6. [Interview walkthrough](docs/interview.md)
+- **Deliberate transaction failure.** `test/whiteboard` creates its own broken project copy. Its rollback assertion expected rows 1 and 3 but observed 1, 2 and 3 with checkpoint `(1,"5")`. Replay returned duplicate with balance 5. The intact executable passed the identical assertion; replay was accepted with balance 6. [Interview walkthrough](docs/decisions.md)
 - **Deliberate history loss.** `bin/check -n /pruning_an_applied_row/` deletes applied identity `1:+10` only in a scratch fixture. Submitting `1:-99` then returns accepted and retains the stale balance 10. The maintenance implementation retains every row; matching and conflicting retries survived VACUUM unchanged.
 - **Ranked follow-up checks.** (1) False acknowledgment after simultaneous replay: after losing the receipt for `2:-1`, race two matching senders against `2:-9`. Five independent trials returned two duplicates and one conflict, and separate SQLite reads retained balance 6. (2) Integer overflow on gap closure: with 1 and 3 both at INT64_MAX, deliver `2:+1` at both seams. Final balance was exactly 18,446,744,073,709,551,615. (3) Measurement and setup: the public CLI benchmark includes interpreter startup, full duplicate replay preserves 100,000 identities, and installation from an empty bundle succeeded. These probes found no additional production defect.
 - The local gem was built from an explicit four-file allowlist, installed in an empty GEM_HOME with the locked sqlite3 gem, and invoked from an unrelated directory. Actual receipts were accepted/accepted/accepted/duplicate/conflict with a final balance of 6. The gem was not published. PostgreSQL implementation and backend equivalence checks are unrun.
@@ -332,10 +332,6 @@ mkdir "$scratch/gem-caller"
 cd "$scratch/gem-caller"
 printf '%s\n' '{"op":"deliver","seq":1,"delta":5}' | "$GEM_HOME/bin/sequence-ledger"
 ```
-
-## Repository metadata draft
-
-The public repository description observed during this run was “A crash-safe local event consumer in Ruby and SQLite.” Its default branch was `main` and its topic list was empty. Proposed description: “Ruby and SQLite event consumers for crash-safe inventory updates and Shopify order and refund reconciliation.” Proposed topics: `ruby`, `sqlite`, `shopify`, `idempotency`, `webhooks`, `fault-tolerance`. This run did not publish commits, open a PR, or change public metadata.
 
 # Historical verification on Ruby 2.6
 

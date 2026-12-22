@@ -1,21 +1,6 @@
-# Explain the ledger in 90 seconds
+# Design decisions
 
-Draw two tables. In `events(seq PRIMARY KEY, delta)`, a row records the first durable payload for that sequence. The single `checkpoint(cursor, balance)` row answers a different question: how far can the consumer apply the stream without skipping anything? SQLite stores the balance as decimal text so a sum of signed 64-bit deltas can grow beyond 64 bits.
-
-1. Deliver `1:+5`. Write the event and checkpoint `(1,5)` in one transaction. Deliver `3:+2`. Save the row, but leave the checkpoint at `(1,5)` because sequence 2 is missing.
-2. Deliver `2:-1`. The transaction inserts 2 and sees both 2 and 3 in order. The checkpoint becomes `(3,6)`. An identical payload for 3 is now a duplicate. A new delta for 3 conflicts with the retained row.
-3. Draw a line at COMMIT. Kill the worker on either side. Before the line, the transaction rolls back and the retry returns `accepted`. After the line, the sender still gets no receipt, but the retry returns `duplicate`. The rows and the checkpoint agree in both cases.
-4. Move the insert into a separate commit. A kill immediately after that commit leaves all three rows durable and the checkpoint at `(1,5)`. Retrying 2 sees its stored identity and returns a duplicate with the stale checkpoint. The complete durable prefix already sums to 6. This is why checking the receipt or row count alone misses the failure.
-
-Run `test/whiteboard` from the project root to compare the deliberately broken scratch copy with the intact executable. Run `bin/demo` for the two supported crash seams.
-
-## How the design translates to production
-
-**PostgreSQL.** Give each stream a checkpoint row and use a unique key on `(stream_id, seq)` for events. In one transaction at READ COMMITTED, lock the stream checkpoint with `SELECT ... FOR UPDATE` before reading or inserting its event. All writers for that stream must take that lock first. Compare any existing delta, drain the prefix, and commit the checkpoint before returning a receipt. Two workers racing on one stream then serialize, while independent streams can advance concurrently. On a deadlock or serialization failure, retry the entire transaction with a bounded deadline. [PostgreSQL row locks](https://www.postgresql.org/docs/current/explicit-locking.html) · [Transaction retries](https://www.postgresql.org/docs/current/mvcc-serialization-failure-handling.html)
-
-**Kafka or SQS.** Commit the SQLite event and checkpoint before acknowledging delivery. For Kafka, disable automatic offset commits and commit the next offset only after all earlier offsets in the partition have durable outcomes. For SQS, delete the message after that commit. A death in between can redeliver the message. A stable application sequence and its original delta absorb the replay. If processing also sends an email or charges a card, store an outbox entry in the same transaction and use a stable idempotency key with the external service. [Kafka delivery semantics](https://kafka.apache.org/41/design/design/) · [SQS at-least-once delivery](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/standard-queues-at-least-once-delivery.html)
-
-**SQLite durability.** The local benchmark observed DELETE journaling, FULL synchronous mode (2), and 4,096-byte pages. The kill harness terminates a real child while the OS and filesystem stay running. A separate connection checks committed rows before the retry. A host power loss also tests whether the filesystem and device honor flushes. WAL would place committed changes in a separate log until checkpointed into the main file; an open reader can delay checkpoint progress. Include those sidecars in storage accounting and use SQLite-aware backups. The measured journal and synchronous settings are in the [benchmark artifact](../benchmark/results.json). [SQLite synchronization levels](https://sqlite.org/pragma.html#pragma_synchronous) · [Write-ahead logging](https://sqlite.org/wal.html)
+The reasons behind the Shopify ledger's main design choices, with their trade-offs and the bugs that informed them.
 
 ## Operating the Shopify ledger
 
@@ -31,7 +16,7 @@ Run `test/whiteboard` from the project root to compare the deliberately broken s
 
 **Ingest backpressure.** The webhook waits only 250 ms for the SQLite write lock and then answers 503, because Shopify retries non-2xx responses. A retry is safe because `(shop, webhook_id)` deduplicates it. With 8 concurrent senders, about 1.5% of attempts got 503. Nothing was lost or duplicated, and the slowest acknowledgment stayed well under Shopify's 5 s timeout. The worker waits up to 5 s instead, because nobody is waiting on it. Group commit and write-ahead logging have since raised ingest from about 72 to 2,500 durable acknowledgments per second. The next step is a queue in front of the database. Holding the HTTP response longer is not, because Shopify removes webhook subscriptions that keep failing.
 
-**One shop's outage.** The worker used to take the oldest delivery first. When one shop's API hung, its older deliveries were picked again after every backoff, and a healthy shop waited 108 s. Now shops take turns, one shop can hold only half of the parallel slots, and a shop that is failing drops to one slot until it recovers. The healthy shop finishes in 0.45 s. My first version looked at every waiting shop for each claim, which took 31 ms with 5,000 shops while holding the write lock. It now seeks to the next shop by name, which takes 0.02 ms at any size. *Tradeoff:* deliveries are no longer processed strictly by age across shops, which is safe because each one triggers a fresh read of its order.
+**One shop's outage.** The worker used to take the oldest delivery first. When one shop's API hung, its older deliveries were picked again after every backoff, and a healthy shop waited 108 s. Now shops take turns, one shop can hold only half of the parallel slots, and a shop that is failing drops to one slot until it recovers. The healthy shop finishes in 0.45 s. The first version looked at every waiting shop for each claim, which took 31 ms with 5,000 shops while holding the write lock. It now seeks to the next shop by name, which takes 0.02 ms at any size. *Tradeoff:* deliveries are no longer processed strictly by age across shops, which is safe because each one triggers a fresh read of its order.
 
 **Write-ahead logging can quietly weaken durability.** Switching the journal made commits look 70 times faster, which was too good. This SQLite build defaults log mode to `synchronous = NORMAL`, so commits were not flushed and a power cut could drop acknowledged webhooks. Asking for `FULL` gives 3.8 ms per commit instead of 12.5 ms, and it is a real flush.
 
@@ -43,12 +28,12 @@ Run `test/whiteboard` from the project root to compare the deliberately broken s
 
 **Coalescing.** The worker treats a webhook as a notification to fetch, not as the order's state. Every delivery for the order that committed before the fetch began is answered by that fetch. The fence is the largest inbox `id` for the order, read before the request, so those deliveries are completed in the same transaction as the payments. A delivery that arrives during the fetch has a larger `id`, stays pending and gets its own fetch. That keeps the rule that a fetch must postdate the webhook it answers. The test injects a webhook in the middle of a fetch and expects exactly two fetches for four deliveries.
 
-**Randomized crash testing.** *What:* `bin/shopify-fuzz` generates random operation sequences and checks four invariants after every step. It also checks exact equality with a reference model after a settle phase. *Why:* the example tests each cover one interleaving that I thought of. The fuzzer combines crashes, faults, duplicates, missed webhooks and failing reconciliation pages in orders I did not think of. *Tradeoffs:*
+**Randomized crash testing.** *What:* `bin/shopify-fuzz` generates random operation sequences and checks four invariants after every step. It also checks exact equality with a reference model after a settle phase. *Why:* the example tests each cover one interleaving written by hand. The fuzzer combines crashes, faults, duplicates, missed webhooks and failing reconciliation pages in orders the examples do not cover. *Tradeoffs:*
 - Most operations run in process for speed. A crash is an exception raised from the worker's commit hooks, so the transaction rolls back (before commit) or stays committed (after commit). The in-process "time advance" sets `next_attempt_at = 0` instead of waiting.
 - The real SIGKILL and multi-process paths are behind `--processes`, because each one spawns Ruby.
 - The oracle is checked by a planted wrong amount, which must be caught and shrunk.
 
-*At Shopify scale:* the model already runs against a real PostgreSQL (`--postgres`). The next step would be a deterministic simulation of many pods. The faults injected would include network partitions between the worker and the database, not only API faults.
+*At larger scale:* the model already runs against a real PostgreSQL (`--postgres`). The next step would be a deterministic simulation of many pods. The faults injected would include network partitions between the worker and the database, not only API faults.
 
 **Payment statuses and currencies.** *What:* every Shopify transaction is kept in `payment_events` with its latest status, and only `SUCCESS` sales, captures and refunds reach the money table. *Why:* a pending capture must not count, but the operator still needs to see it. An authorization must be visible to tell whether captures exceed it. *Tradeoffs:*
 - Status only moves from an open status to a final one. A stale fetch that shows an older open status is ignored rather than rejected, because two workers can fetch the same order at different moments.
@@ -58,14 +43,14 @@ Run `test/whiteboard` from the project root to compare the deliberately broken s
 **PostgreSQL workers.** *What:* `bin/shopify-pg-worker` claims deliveries with `FOR UPDATE SKIP LOCKED` and a 60 s lease, then applies the shared payment rules through a small adapter. *Why:* SQLite claims rely on PID liveness, which only works on one host. SKIP LOCKED lets many machines pick different rows without waiting on each other. *Tradeoffs:*
 - A dead worker's delivery waits up to the lease length before another worker takes it.
 - Applying payments is idempotent, so a worker whose lease expired mid-fetch can at worst repeat a fetch. It cannot double-count.
-- Ingest (`SHOPIFY_LEDGER_INBOX=postgres`), the worker and reconciliation (through `Postgres::Store`) are ported. The operator tools still read SQLite.
+- Ingest (`SHOPIFY_LEDGER_INBOX=postgres`), the worker and reconciliation (through `Postgres::Store`) are ported. Backup, maintenance, restore and shop moves are SQLite-only, while the PostgreSQL command line has `status`, `audit` and `deliveries`.
 
 **Moving a shop between databases.** *What:* `bin/shopify-move-shop` copies and verifies, then switches the route, then cleans up. Each step is idempotent, and a crash test covers each seam. *Why:* sharding by shop means a shop eventually has to move without losing or double-counting money. *Tradeoffs:*
 - The route lives in the config file, so running processes must be restarted, and ingest must pause during the move.
 - With a central routing table and a per-shop write fence, the move could run online.
 - Cleanup refuses rather than merging when the old copy changed. Merging two inboxes automatically is exactly where silent loss would hide.
 
-**What the fuzzer found (a story to tell).** When shop moves were added to the fuzzer's operations, the second campaign failed within seconds. The shrinker cut it down to a move that crashed after copying, followed by ordinary work on the old route, then a settle.
+**What the fuzzer found.** When shop moves were added to the fuzzer's operations, the second campaign failed within seconds. The shrinker cut it down to a move that crashed after copying, followed by ordinary work on the old route, then a settle.
 - **First bug:** cleanup compared the orphan copy with the routed copy for exact equality, so a copy that had gone stale was refused forever. The fix asks a different question: does the old database hold any delivery or payment that the routed copy lacks? A stale copy loses nothing; an unknown delivery needs an operator.
 - **Second bug:** a worker draining the old database kept processing the stale copy's deliveries. Claims now skip shops routed elsewhere.
 
