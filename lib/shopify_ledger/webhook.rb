@@ -154,27 +154,34 @@ module ShopifyLedger
       order_id = order_gid(topic, payload) if payload.is_a?(Hash)
       return respond(response, notes, 400, "invalid_payload") unless order_id
 
-      inbox = @postgres || @inboxes.fetch(@config.database_for(shop))
-      stored = inbox.receive(shop: shop, webhook_id: webhook_id, topic: topic, order_id: order_id, after_commit: @after_commit)
+      store(response, notes, shop: shop, webhook_id: webhook_id, topic: topic, order_id: order_id)
+    end
+
+    def store(response, notes, **delivery)
+      inbox = @postgres || @inboxes.fetch(@config.database_for(delivery[:shop]))
+      stored = inbox.receive(**delivery, after_commit: @after_commit)
       @health.recovered!
       respond(response, notes, 200)
       notes[:reason] = stored ? "stored" : "duplicate"
     rescue Inbox::IdentityConflict
       respond(response, notes, 409, "delivery_id_conflict")
     rescue SQLite3::BusyException, SQLite3::LockedException
-      response["Retry-After"] = "1"
-      respond(response, notes, 503, "storage_busy")
-    rescue Storage::Replaced
+      unstored(response, notes, "storage_busy")
+    rescue Storage::Replaced => error
       @health.failed!
-      response["Retry-After"] = "60"
-      respond(response, notes, 503, "storage_replaced")
+      unstored(response, notes, "storage_replaced", error: error, retry_after: 60)
     rescue StandardError => error
-      raise unless defined?(PG::Error) && error.is_a?(PG::Error)
-
-      # The delivery was not acknowledged, so Shopify retries it.
+      # A full disk, a damaged or foreign file, a lost database server. The
+      # sender learns only that it should try again; the log says what failed.
       @health.failed!
-      response["Retry-After"] = "1"
-      respond(response, notes, 503, "storage_unavailable")
+      unstored(response, notes, "storage_unavailable", error: error)
+    end
+
+    # The delivery was not acknowledged, so Shopify retries it.
+    def unstored(response, notes, reason, error: nil, retry_after: 1)
+      notes[:error] = "#{error.class}: #{error.message}" if error
+      response["Retry-After"] = retry_after.to_s
+      respond(response, notes, 503, reason)
     end
 
     def header(request, name)
