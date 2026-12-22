@@ -1,4 +1,5 @@
 require "minitest/autorun"
+require "minitest/mock"
 require_relative "../../lib/event_consumer/bundle"
 require_relative "../../lib/shopify_ledger/reconciliation"
 require_relative "../support/shopify_fixture"
@@ -45,6 +46,118 @@ class ShopifyPostgresTest < Minitest::Test
     stdout, stderr, status = worker(run, "summary", ALPHA)
     assert status.success?, stderr
     JSON.parse(stdout).fetch("totals").fetch(0).fetch("net")
+  end
+
+  def config_for(run)
+    ShopifyLedger::Config.read(run.instance_variable_get(:@config_path))
+  end
+
+  def in_process(run)
+    saved = ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"]
+    ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = "1"
+    yield config_for(run)
+  ensure
+    saved ? ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = saved : ENV.delete("SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK")
+  end
+
+  def database_time
+    @db.get_first_value("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
+  end
+
+  # Runs the block while the fake Admin API is answering the order's fetch.
+  def during_fetch(run, number, amount = "10.00", code: 200, &block)
+    body = if code == 200
+             { data: { order: { id: order_gid(number),
+                                transactions: [ShopifyFixture.transaction("gid://shopify/OrderTransaction/#{number}", "SALE", amount)],
+                                transactionsCount: { count: 1, precision: "EXACT" } } } }
+           else
+             { errors: [{ message: "down" }] }
+           end
+    run.admin.arrange(ALPHA, "OrderPayments", order_gid(number), body, code: code, &block)
+  end
+
+  def test_a_claim_outlasts_the_longest_possible_fetch
+    ShopifyFixture.run do |run|
+      run.configure(api_attempts: 3)
+      receive("sale", 1)
+      remaining = nil
+      during_fetch(run, 1) { remaining = @db.get_first_value("SELECT claimed_until FROM inbox") - database_time }
+      stdout, = worker(run, "--once")
+      assert_equal({ "status" => "processed" }, JSON.parse(stdout))
+      # Three requests of 5 s to open, 5 s to write, 10 s to read and a 2 s delay.
+      assert_operator remaining, :>=, 66
+    end
+  end
+
+  def test_a_failure_after_another_worker_took_over_the_claim_is_dropped
+    ShopifyFixture.run do |run|
+      run.configure(max_attempts: 1)
+      receive("sale", 1)
+      during_fetch(run, 1, code: 500) do
+        @db.execute("UPDATE inbox SET claimed_by = 'other-machine', claimed_until = ?", [database_time + 60])
+      end
+      stdout, stderr, status = worker(run, "--once")
+      assert status.success?, stderr
+      assert_equal({ "status" => "idle" }, JSON.parse(stdout))
+      assert_equal [[0, nil, "other-machine"]], @db.execute("SELECT attempts, parked_at, claimed_by FROM inbox")
+    end
+  end
+
+  def test_a_lease_that_expires_during_a_fetch_loses_no_payment
+    ShopifyFixture.run do |run|
+      run.configure(max_attempts: 1)
+      receive("sale", 1)
+      in_process(run) do |config|
+        first_request = true
+        other = ShopifyLedger::Postgres::Database.new(URL)
+        competing = nil
+        during_fetch(run, 1) do
+          next unless first_request
+
+          first_request = false
+          @db.execute("UPDATE inbox SET claimed_until = 0")
+          competing = ShopifyLedger::Postgres::Worker.new(config, other, owner: "late").run_once
+        end
+        assert_equal "idle", ShopifyLedger::Postgres::Worker.new(config, @db, owner: "early").run_once
+        assert_equal "processed", competing
+        assert_equal [[1, nil, 0]], @db.execute("SELECT processed, parked_at, attempts FROM inbox")
+        assert_equal [[1]], @db.execute("SELECT COUNT(*) FROM transactions")
+      ensure
+        other&.close
+      end
+    end
+  end
+
+  def test_a_fast_host_clock_does_not_take_over_a_live_lease
+    ShopifyFixture.run do |run|
+      receive("sale", 1)
+      arrange_order(run, 1, "10.00")
+      @db.execute("UPDATE inbox SET claimed_by = 'other-machine', claimed_until = ?", [database_time + 120])
+      in_process(run) do |config|
+        ahead = Time.now + 3600
+        Time.stub(:now, ahead) do
+          assert_equal "idle", ShopifyLedger::Postgres::Worker.new(config, @db).run_once
+        end
+      end
+    end
+  end
+
+  def test_two_processes_with_the_same_machine_name_hold_separate_claims
+    ShopifyFixture.run do |run|
+      receive("sale", 1)
+      owners = []
+      during_fetch(run, 1, code: 500) do
+        owners << @db.get_first_value("SELECT claimed_by FROM inbox")
+      end
+      in_process(run) do |config|
+        2.times do
+          ShopifyLedger::Postgres::Worker.new(config, @db, owner: "machine").run_once
+          @db.execute("UPDATE inbox SET next_attempt_at = 0")
+        end
+      end
+      assert_equal 2, owners.uniq.size, owners.inspect
+      owners.each { |owner| assert owner.start_with?("machine:"), owner }
+    end
   end
 
   def test_scratch_url_appends_search_path_with_or_without_existing_query

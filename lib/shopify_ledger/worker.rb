@@ -63,6 +63,12 @@ module ShopifyLedger
       [2**([attempts, 5].min + 1), 60].min
     end
 
+    # Upper bound on one attempt's Admin fetch: open, write and read timeouts
+    # plus the capped retry delay per request, with slack. A claim lasts this long.
+    def self.lease(config)
+      config.api_attempts * (Admin::OPEN_TIMEOUT + Admin::WRITE_TIMEOUT + config.api_read_timeout + Admin::MAX_DELAY) + 10
+    end
+
     private
 
     def storage_error(error) = Log.event("worker_storage_error", error: "#{error.class}: #{error.message}")
@@ -233,11 +239,7 @@ module ShopifyLedger
       true
     end
 
-    # Upper bound on one attempt's Admin fetch: open, write and read timeouts
-    # plus the capped retry delay per request, with slack.
-    def lease
-      @config.api_attempts * (Admin::OPEN_TIMEOUT + Admin::WRITE_TIMEOUT + @config.api_read_timeout + Admin::MAX_DELAY) + 10
-    end
+    def lease = self.class.lease(@config)
 
     # Returns the order's payment entries, or nil and the error.
     def fetch(delivery)

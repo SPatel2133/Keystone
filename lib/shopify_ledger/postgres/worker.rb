@@ -1,12 +1,19 @@
+require "securerandom"
+require_relative "../worker"
+
 module ShopifyLedger
   module Postgres
     class Worker
-      LEASE = 60
+      # Leases and backoffs are compared between machines, so both come from the
+      # one clock they share.
+      CLOCK = "floor(extract(epoch from clock_timestamp()))::bigint".freeze
 
+      # The suffix tells this process from an earlier one, or a second one,
+      # given the same name.
       def initialize(config, db, owner: "#{Socket.gethostname}:#{Process.pid}")
         @config = config
         @db = db
-        @owner = owner
+        @owner = "#{owner}:#{SecureRandom.hex(4)}"
       end
 
       def drain
@@ -58,13 +65,12 @@ module ShopifyLedger
       private
 
       def claim_next
-        now = Time.now.to_i
-        @db.get_first_row(<<~SQL, [@owner, now + LEASE, now, now])
-          UPDATE inbox SET claimed_by = ?, claimed_until = ?
+        @db.get_first_row(<<~SQL, [@owner, ShopifyLedger::Worker.lease(@config).ceil])
+          UPDATE inbox SET claimed_by = ?, claimed_until = #{CLOCK} + ?
           WHERE id = (
             SELECT id FROM inbox
-            WHERE processed = 0 AND parked_at IS NULL AND next_attempt_at <= ?
-              AND (claimed_until IS NULL OR claimed_until <= ?)
+            WHERE processed = 0 AND parked_at IS NULL AND next_attempt_at <= #{CLOCK}
+              AND (claimed_until IS NULL OR claimed_until <= #{CLOCK})
             ORDER BY id LIMIT 1
             FOR UPDATE SKIP LOCKED
           )
@@ -75,11 +81,14 @@ module ShopifyLedger
       def defer(id, attempts, requeues, error)
         now = Time.now.to_i
         parked = attempts + 1 >= @config.max_attempts
-        # The attempts guard drops a stale failure after an operator retry.
-        updated = @db.execute(<<~SQL, [error.message, now + [2**(attempts + 1), 60].min, parked ? now : nil, now, id, attempts, requeues])
-          UPDATE inbox SET attempts = attempts + 1, last_error = ?, next_attempt_at = ?, parked_at = ?,
+        delay = ShopifyLedger::Worker.delay(attempts)
+        # The attempts guard drops a stale failure after an operator retry, and
+        # the owner guard after another worker took over an expired claim.
+        values = [error.message, delay, parked ? now : nil, now, id, attempts, requeues, @owner]
+        updated = @db.execute(<<~SQL, values)
+          UPDATE inbox SET attempts = attempts + 1, last_error = ?, next_attempt_at = #{CLOCK} + ?, parked_at = ?,
                            last_attempt_at = ?, claimed_by = NULL, claimed_until = NULL
-          WHERE id = ? AND processed = 0 AND parked_at IS NULL AND attempts = ? AND requeues = ?
+          WHERE id = ? AND processed = 0 AND parked_at IS NULL AND attempts = ? AND requeues = ? AND claimed_by = ?
           RETURNING id
         SQL
         if updated.empty?
