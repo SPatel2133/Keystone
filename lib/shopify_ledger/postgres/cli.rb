@@ -14,9 +14,15 @@ module ShopifyLedger
         puts JSON.generate(status: status)
         %w[retry parked].include?(status) ? 1 : 0
       in ["--drain"] if hooks.empty?
-        result = worker.drain
-        puts JSON.generate(result)
-        result["retry"] + result["parked"] > 0 ? 1 : 0
+        drain(worker, limit: nil)
+      in ["--drain", "--limit", String => count] if hooks.empty?
+        limit = Integer(count, 10, exception: false)
+        raise ArgumentError, "--limit must be from 1 to 1000000" unless limit&.between?(1, 1_000_000)
+
+        drain(worker, limit: limit)
+      in ["--watch"] if hooks.empty?
+        require_relative "../cli"
+        ShopifyLedger::CLI.watch(worker)
       in ["reconcile", String => shop]
         require_relative "../reconciliation"
         checkpoint = Reconciliation.new(worker_config = Config.load, store: Store.new(db)).run(shop)
@@ -48,11 +54,20 @@ module ShopifyLedger
         puts JSON.generate(shop: shop, totals: Payments.summary(db, shop))
         0
       else
-        raise ArgumentError, "usage: bin/shopify-pg-worker --once | --drain | reconcile SHOP | status [SHOP...] | summary SHOP | " \
+        raise ArgumentError, "usage: bin/shopify-pg-worker --once | --drain [--limit N] | --watch | reconcile SHOP | status [SHOP...] | summary SHOP | " \
                             "audit SHOP [--order ORDER_GID] | deliveries list SHOP STATE | deliveries retry SHOP WEBHOOK_ID"
       end
     ensure
       db&.close
+    end
+
+    # As with --watch, SIGTERM or SIGINT lets the running fetches finish.
+    def self.drain(worker, limit:)
+      stopping = false
+      %w[TERM INT].each { |signal| Signal.trap(signal) { stopping = true } }
+      counts = worker.drain(limit: limit, stop: -> { stopping })
+      puts JSON.generate(counts)
+      counts.values_at("retry", "parked").sum.zero? && counts["status"] != "storage_error" ? 0 : 1
     end
   end
 end

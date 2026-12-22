@@ -2,6 +2,7 @@ require "minitest/autorun"
 require "minitest/mock"
 require "open3"
 require "socket"
+require "timeout"
 require_relative "../../lib/event_consumer/bundle"
 require_relative "../../lib/shopify_ledger/reconciliation"
 require_relative "../support/shopify_fixture"
@@ -377,6 +378,63 @@ class ShopifyPostgresTest < Minitest::Test
     @db.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, 0)", [ShopifyLedger::Postgres::MIGRATIONS.size + 1])
     error = assert_raises(ArgumentError) { @db.migrate }
     assert_match(/incompatible/, error.message)
+  end
+
+  # Without SQLite's write lock, the shop a round of turns started on can be
+  # finished by another worker before the round comes back to it.
+  def test_a_round_of_turns_ends_when_another_worker_finishes_a_shop_during_it
+    ShopifyFixture.run do |run|
+      [ALPHA, BETA].each do |shop|
+        ShopifyLedger::Postgres.receive(@db, shop: shop, webhook_id: "w", topic: "orders/updated", order_id: order_gid(1))
+      end
+      in_process(run) do |config|
+        claimer = ShopifyLedger::Postgres::Worker.new(config, @db)
+        looked = []
+        taken_elsewhere = lambda do |db, shop, *|
+          looked << shop
+          db.execute("UPDATE inbox SET processed = 1 WHERE shop = ?", [ALPHA])
+          nil
+        end
+        claimer.stub(:take, taken_elsewhere) do
+          assert_equal "idle", Timeout.timeout(20) { claimer.run_once }
+        end
+        assert_equal [ALPHA, BETA], looked
+      end
+    end
+  end
+
+  def test_an_interrupted_drain_hands_its_claims_back
+    ShopifyFixture.run do |run|
+      run.configure(worker_concurrency: 4, worker_shop_concurrency: 4)
+      1.upto(4) do |number|
+        arrange_order(run, number, "1.00", latency: 0.5)
+        receive("d#{number}", number)
+      end
+      in_process(run) do |config|
+        checks = 0
+        interrupt = -> { (checks += 1) > 1 ? raise(Interrupt) : false }
+        claimer = ShopifyLedger::Postgres::Worker.new(config, @db)
+        arrange_order(run, 1, "1.00")
+        assert_raises(Interrupt) { claimer.drain(stop: interrupt) }
+      end
+      assert_equal [[0]], @db.execute("SELECT COUNT(claimed_by) FROM inbox")
+    end
+  end
+
+  def test_a_parallel_drain_stops_when_the_database_keeps_failing
+    ShopifyFixture.run do |run|
+      run.configure(worker_concurrency: 4, worker_shop_concurrency: 4)
+      1.upto(30) do |number|
+        arrange_order(run, number, "13.00")
+        receive("d#{number}", number)
+      end
+      reject_amount("13.00", sqlstate: "53100")
+      counts, status, = drain(run)
+      assert_equal ["storage_error", 1], [counts.fetch("status"), status]
+      # At most the five failures, and the fetches that were already running.
+      assert_operator run.admin.requests.size, :<=, 12
+      assert_equal [[0]], @db.execute("SELECT COUNT(claimed_by) FROM inbox")
+    end
   end
 
   def test_scratch_url_appends_search_path_with_or_without_existing_query
@@ -769,3 +827,5 @@ class ShopifyPostgresTest < Minitest::Test
     previous_http_setting ? ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = previous_http_setting : ENV.delete("SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK")
   end
 end
+
+require_relative "../support/shopify_postgres_ports"

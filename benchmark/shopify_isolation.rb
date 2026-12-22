@@ -2,17 +2,39 @@
 # One shop's Admin API stops responding while another shop is healthy. STUCK
 # deliveries for the unresponsive shop are queued first, then HEALTHY ones, and
 # one `bin/shopify-worker --drain` runs. Reports how long the healthy shop
-# waits. Usage: ruby benchmark/shopify_isolation.rb [STUCK] [HEALTHY] [CONCURRENCY]
+# waits. With "postgres", the same runs through bin/shopify-pg-worker in a
+# scratch schema of SHOPIFY_LEDGER_POSTGRES_URL.
+# Usage: ruby benchmark/shopify_isolation.rb [STUCK] [HEALTHY] [CONCURRENCY] [sqlite|postgres]
 require_relative "../lib/event_consumer/bundle"
 require_relative "../test/support/shopify_scenarios"
 
 stuck = Integer(ARGV.fetch(0, "20"))
 healthy = Integer(ARGV.fetch(1, "40"))
 concurrency = Integer(ARGV.fetch(2, "16"))
+backend = ARGV.fetch(3, "sqlite")
+abort "backend must be sqlite or postgres" unless %w[sqlite postgres].include?(backend)
 latency = 0.05
 timeout = 1
 
+pg = nil
+if backend == "postgres"
+  require_relative "../lib/shopify_ledger/postgres"
+  base_url = ENV.fetch("SHOPIFY_LEDGER_POSTGRES_URL")
+  schema = ShopifyLedger::Postgres.scratch_schema_name
+  plain = ShopifyLedger::Postgres::Database.new(base_url)
+  plain.execute("CREATE SCHEMA #{schema}")
+  ENV["SHOPIFY_LEDGER_POSTGRES_URL"] = ShopifyLedger::Postgres.scratch_url(base_url, schema)
+  at_exit do
+    pg&.close
+    plain.execute("DROP SCHEMA IF EXISTS #{schema} CASCADE")
+    plain.close
+  end
+  require_relative "../test/support/shopify_postgres_port"
+  pg = ShopifyLedger::Postgres::Database.new(ENV.fetch("SHOPIFY_LEDGER_POSTGRES_URL")).migrate
+end
+
 result = ShopifyFixture.run do |run|
+  run.extend(ShopifyPostgresPort::Run).postgres = pg if pg
   run.configure(worker_concurrency: concurrency, api_read_timeout: timeout)
   arrange = lambda do |shop, number, delay|
     order = "gid://shopify/Order/#{number}"
@@ -45,7 +67,7 @@ result = ShopifyFixture.run do |run|
   Process.kill("TERM", waiter.pid) if waiter.alive?
   waiter.value
   readers.each(&:value)
-  { stuck_deliveries: stuck, healthy_deliveries: healthy, worker_concurrency: concurrency, api_read_timeout_seconds: timeout,
+  { backend: backend, stuck_deliveries: stuck, healthy_deliveries: healthy, worker_concurrency: concurrency, api_read_timeout_seconds: timeout,
     healthy_shop_first_seconds: waits[:first], healthy_shop_all_seconds: waits[:all] }
 end
 puts JSON.generate(result)

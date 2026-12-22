@@ -98,7 +98,11 @@ module ShopifyLedger
     # made before versions were recorded, so it only adds what is missing. Its
     # column additions come before its indexes: taking the strongest lock first
     # means the upgrade cannot deadlock by asking for more later.
-    MIGRATIONS = [SCHEMA].freeze
+    MIGRATIONS = [
+      SCHEMA,
+      # Each shop's oldest unfinished delivery, for shops taking turns.
+      ["CREATE INDEX IF NOT EXISTS inbox_unfinished_by_shop ON inbox (shop, id) WHERE processed = 0 AND parked_at IS NULL"]
+    ].freeze
     # How long an upgrade waits for a busy table before giving up, so it does
     # not leave webhooks and workers queued behind it.
     MIGRATION_LOCK_TIMEOUT_MS = 2000
