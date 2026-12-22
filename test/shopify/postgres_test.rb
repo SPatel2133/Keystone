@@ -1,5 +1,6 @@
 require "minitest/autorun"
 require "minitest/mock"
+require "socket"
 require_relative "../../lib/event_consumer/bundle"
 require_relative "../../lib/shopify_ledger/reconciliation"
 require_relative "../support/shopify_fixture"
@@ -157,6 +158,53 @@ class ShopifyPostgresTest < Minitest::Test
       end
       assert_equal 2, owners.uniq.size, owners.inspect
       owners.each { |owner| assert owner.start_with?("machine:"), owner }
+    end
+  end
+
+  def connect_with(setting)
+    separator = URL.include?("?") ? "&" : "?"
+    ShopifyLedger::Postgres::Database.new("#{URL}#{separator}options=-c#{setting.sub("=", "%3D")}")
+  end
+
+  def test_a_server_that_does_not_force_commits_to_disk_is_overruled_but_a_stricter_one_is_kept
+    { "off" => "on", "local" => "on", "remote_apply" => "remote_apply" }.each do |server, expected|
+      db = connect_with("synchronous_commit=#{server}")
+      assert_equal expected, db.get_first_value("SHOW synchronous_commit"), server
+      db.reset
+      assert_equal expected, db.get_first_value("SHOW synchronous_commit"), "#{server} after reconnecting"
+    ensure
+      db&.close
+    end
+  end
+
+  def test_connecting_to_a_server_that_never_answers_gives_up
+    silent = TCPServer.new("127.0.0.1", 0)
+    attempt = Thread.new do
+      ShopifyLedger::Postgres::Database.new("postgres://postgres@127.0.0.1:#{silent.addr[1]}/ledger")
+    rescue PG::Error => error
+      error
+    end
+    assert attempt.join(30), "the connection attempt never gave up"
+    assert_kind_of PG::ConnectionBad, attempt.value
+  ensure
+    attempt&.kill
+    silent&.close
+  end
+
+  def test_webhooks_get_503_instead_of_hanging_while_the_inbox_is_locked
+    ShopifyFixture.run do |run|
+      ENV["SHOPIFY_LEDGER_INBOX"] = "postgres"
+      run.with_endpoint do
+        assert_equal 200, run.deliver("before")
+        @db.transaction do |db|
+          db.execute("LOCK TABLE inbox IN ACCESS EXCLUSIVE MODE")
+          assert_equal 503, run.deliver("during")
+        end
+        assert_equal 200, run.deliver("during")
+      end
+      assert_equal [["before"], ["during"]], @db.execute("SELECT webhook_id FROM inbox ORDER BY id")
+    ensure
+      ENV.delete("SHOPIFY_LEDGER_INBOX")
     end
   end
 

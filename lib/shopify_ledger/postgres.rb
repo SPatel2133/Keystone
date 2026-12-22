@@ -116,11 +116,29 @@ module ShopifyLedger
     end
 
     class Database
-      def initialize(url)
+      # Without these, a server that stops answering is waited on for good.
+      NETWORK = { connect_timeout: 5, keepalives: 1, keepalives_idle: 30, keepalives_interval: 10,
+                  keepalives_count: 3, tcp_user_timeout: 60_000 }.freeze
+
+      # The timeouts, in milliseconds, bound waiting for a lock and running one
+      # statement. Workers and tools can wait; webhooks pass much shorter ones.
+      def initialize(url, lock_timeout: 5000, statement_timeout: 60_000)
         Postgres.load_driver
-        @connection = PG.connect(url)
+        @timeouts = { lock_timeout: lock_timeout, statement_timeout: statement_timeout }
+        # A value named in the URL wins over ours.
+        named = PG::Connection.conninfo_parse(url).filter_map { |option| option[:keyword].to_sym if option[:val] }
+        @connection = PG.connect(url, **NETWORK.except(*named))
         @connection.type_map_for_results = PG::BasicTypeMapForResults.new(@connection)
-        @connection.exec("SET client_min_messages TO warning")
+        configure
+      end
+
+      # Lost, or reconnected without the settings below taking effect.
+      def broken? = @connection.status != PG::CONNECTION_OK || !@configured
+
+      def reset
+        @configured = false
+        @connection.reset
+        configure
       end
 
       def execute(statement, parameters = [], &block)
@@ -133,7 +151,6 @@ module ShopifyLedger
       def get_first_value(statement, parameters = []) = get_first_row(statement, parameters)&.first
       def transaction(&block) = @connection.transaction { block.call(self) }
       def close = @connection.close
-      def reset = @connection.reset
 
       def migrate
         @connection.transaction do
@@ -141,6 +158,19 @@ module ShopifyLedger
           SCHEMA.each { |statement| @connection.exec(statement) }
         end
         self
+      end
+
+      private
+
+      def configure
+        @connection.exec("SET client_min_messages TO warning")
+        @timeouts.each { |name, milliseconds| @connection.exec("SET #{name} = #{Integer(milliseconds)}") }
+        # A webhook is acknowledged once committed, so a commit must reach the
+        # server's disk whatever its default says. remote_apply asks for more.
+        unless @connection.exec("SHOW synchronous_commit").getvalue(0, 0) == "remote_apply"
+          @connection.exec("SET synchronous_commit = on")
+        end
+        @configured = true
       end
     end
 
@@ -179,22 +209,21 @@ module ShopifyLedger
     # Webhook ingest into PostgreSQL. WEBrick serves requests on threads and a
     # PG connection is not thread-safe, so requests share one connection in turn.
     class Inbox
+      # Shopify gives up after 5 s. A locked or stalled database answers 503
+      # well before that, and the delivery is sent again.
+      LOCK_TIMEOUT_MS = 1000
+      STATEMENT_TIMEOUT_MS = 2000
+
       def initialize(url)
-        @db = Database.new(url).migrate
+        Database.new(url).tap(&:migrate).close
+        @db = Database.new(url, lock_timeout: LOCK_TIMEOUT_MS, statement_timeout: STATEMENT_TIMEOUT_MS)
         @mutex = Mutex.new
       end
 
       def receive(shop:, webhook_id:, topic:, order_id:, after_commit: nil)
         inserted = @mutex.synchronize do
+          @db.reset if @db.broken?
           Postgres.receive(@db, shop: shop, webhook_id: webhook_id, topic: topic, order_id: order_id)
-        rescue PG::ConnectionBad, PG::UnableToSend
-          # This delivery gets a 503 and is redelivered; the next one uses a fresh connection.
-          begin
-            @db.reset
-          rescue PG::Error
-            nil
-          end
-          raise
         end
         after_commit&.call if inserted
         inserted
