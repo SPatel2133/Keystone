@@ -27,7 +27,8 @@ queue.close
 lock = Mutex.new
 totals = Hash.new(0)
 failed = []
-Array.new((Etc.nprocessors / 2).clamp(2, 6)) do
+# Tests mostly wait for other processes, so one per core keeps up.
+Array.new(Etc.nprocessors.clamp(2, 6)) do
   Thread.new do
     while (file = queue.pop)
       output, status = Open3.capture2e({ "SHOPIFY_TEST_OWN_SCHEMA" => "1" }, RbConfig.ruby, "-r#{bundle}", "-rminitest/autorun", file)
