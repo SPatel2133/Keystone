@@ -135,7 +135,10 @@ module ShopifyLedger
 
     def deliver(request, body, response, notes)
       signature = header(request, "x-shopify-hmac-sha256")
-      return respond(response, notes, 401, "invalid_signature") unless signed?(body, signature)
+      secret = signing_secret(body, signature)
+      return respond(response, notes, 401, "invalid_signature") unless secret
+
+      note_old_secret(notes) if secret.positive?
 
       shop = header(request, "x-shopify-shop-domain")
       webhook_id = header(request, "x-shopify-webhook-id")
@@ -181,18 +184,25 @@ module ShopifyLedger
       value.encode(Encoding::UTF_8) if !value.empty? && value.ascii_only?
     end
 
-    def signed?(body, signature)
-      return false unless signature
+    # The position of the secret that signed the body, or nil. Every secret is
+    # compared, each in constant time, so the time taken does not say which.
+    def signing_secret(body, signature)
+      return unless signature
 
       supplied = Base64.strict_decode64(signature)
-      expected = OpenSSL::HMAC.digest("SHA256", @config.secret, body)
-      return false unless supplied.bytesize == expected.bytesize
-
-      difference = 0
-      expected.each_byte.with_index { |byte, index| difference |= byte ^ supplied.getbyte(index) }
-      difference.zero?
+      matches = @config.secrets.map do |secret|
+        expected = OpenSSL::HMAC.digest("SHA256", secret, body)
+        supplied.bytesize == expected.bytesize && OpenSSL.fixed_length_secure_compare(expected, supplied)
+      end
+      matches.index(true)
     rescue ArgumentError
-      false
+      nil
+    end
+
+    # Once nothing is counted here, the older secret can leave the configuration.
+    def note_old_secret(notes)
+      notes[:old_secret] = true
+      @metrics.old_secret(notes[:shop])
     end
 
     def parse(body)

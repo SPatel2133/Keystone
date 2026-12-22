@@ -34,6 +34,7 @@ module ShopifyLedger
     def initialize
       @lock = Mutex.new
       @responses = Hash.new(0)
+      @old_secrets = Hash.new(0)
       @acknowledgments = Histogram.new(ACK_BUCKETS)
       @groups = Histogram.new(GROUP_BUCKETS)
       @in_progress = 0
@@ -47,6 +48,7 @@ module ShopifyLedger
       @lock.synchronize { @responses[[route, status, reason, shop]] += 1 }
     end
 
+    def old_secret(shop) = @lock.synchronize { @old_secrets[shop] += 1 }
     def acknowledged(seconds) = @lock.synchronize { @acknowledgments.observe(seconds) }
     def group(size) = @lock.synchronize { @groups.observe(size) }
 
@@ -54,6 +56,8 @@ module ShopifyLedger
       @lock.synchronize do
         [
           *family("shopify_webhook_responses_total", "counter", "Responses sent", response_lines),
+          *family("shopify_webhook_old_secret_total", "counter", "Signed requests that used an older client secret",
+                  @old_secrets.map { |shop, count| %(shopify_webhook_old_secret_total{shop="#{shop}"} #{count}) }),
           *family("shopify_webhook_acknowledgment_seconds", "histogram", "Time from a webhook's first byte to its response",
                   @acknowledgments.lines("shopify_webhook_acknowledgment_seconds")),
           *family("shopify_webhook_group_size", "histogram", "Deliveries stored by one commit",

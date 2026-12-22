@@ -82,7 +82,7 @@ module ShopifyLedger
       @metrics.response(route: route, status: status, reason: notes[:reason], shop: notes[:shop])
       @metrics.acknowledged(seconds) if route == "webhooks"
       Log.event("webhook_response", status: status, reason: notes[:reason], route: route,
-                                    ms: (seconds * 1000).round(1), **notes.slice(:shop, :webhook_id, :error))
+                                    ms: (seconds * 1000).round(1), **notes.slice(:shop, :webhook_id, :old_secret, :error))
     end
 
     # False when there is nothing to answer.

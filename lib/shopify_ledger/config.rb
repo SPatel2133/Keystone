@@ -22,7 +22,10 @@ module ShopifyLedger
     DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024
     DEFAULT_MAX_CONNECTIONS = 100
 
-    attr_reader :database, :secret, :max_attempts, :api_attempts, :api_read_timeout, :path,
+    # The current client secret plus the ones it is replacing.
+    MAX_SECRETS = 3
+
+    attr_reader :database, :secrets, :max_attempts, :api_attempts, :api_read_timeout, :path,
                 :worker_concurrency, :worker_shop_concurrency,
                 :request_timeout, :max_body_bytes, :max_connections
 
@@ -44,7 +47,7 @@ module ShopifyLedger
 
       @path = path&.freeze
       @database = File.expand_path(required_string(data, "database"), directory).freeze
-      @secret = required_string(data, "secret").freeze
+      @secrets = secret_list(data).freeze
       @max_attempts = data.fetch("max_attempts", DEFAULT_MAX_ATTEMPTS)
       unless @max_attempts.is_a?(Integer) && @max_attempts.between?(1, 1000)
         raise ArgumentError, "max_attempts must be an integer from 1 to 1000"
@@ -136,6 +139,17 @@ module ShopifyLedger
       return value if value.is_a?(Integer) && range.cover?(value)
 
       raise ArgumentError, "#{key} must be an integer from #{range.min} to #{range.max}"
+    end
+
+    # "secret" is one string, or a list with the current one first.
+    def secret_list(data)
+      values = data["secret"]
+      values = [values] unless values.is_a?(Array)
+      unless values.size.between?(1, MAX_SECRETS)
+        raise ArgumentError, "secret must be a string or a list of 1 to #{MAX_SECRETS} strings"
+      end
+
+      values.map { |value| required_string({ "secret" => value }, "secret").dup.freeze }
     end
 
     def required_string(data, key)
