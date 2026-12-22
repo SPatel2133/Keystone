@@ -44,6 +44,7 @@ module ShopifyLedger
           copy.close
         end
       end
+      single_file(partial)
       report = verify(partial)
       begin
         File.link(partial, destination)
@@ -56,6 +57,16 @@ module ShopifyLedger
     end
 
     private
+
+    # The copy inherits write-ahead logging. A rollback journal keeps the whole
+    # backup in one file that can be moved or opened read-only.
+    def single_file(path)
+      db = SQLite3::Database.new(path)
+      db.execute("PRAGMA fullfsync = ON")
+      db.execute("PRAGMA journal_mode = DELETE")
+    ensure
+      db&.close
+    end
 
     def verify(path)
       db = SQLite3::Database.new(path, readonly: true)

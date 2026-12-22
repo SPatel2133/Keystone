@@ -14,7 +14,7 @@ module ShopifyLedger
 
     def initialize(config, after_commit: nil)
       @config = config
-      @inboxes = Hash.new { |cache, path| cache[path] = Inbox.new(Storage.new(path)) }
+      @inboxes = Hash.new { |cache, path| cache[path] = Inbox.new(Storage.new(path), keep_open: true) }
       # SHOPIFY_LEDGER_INBOX=postgres sends every delivery to SHOPIFY_LEDGER_POSTGRES_URL.
       if ENV["SHOPIFY_LEDGER_INBOX"] == "postgres"
         require_relative "postgres"

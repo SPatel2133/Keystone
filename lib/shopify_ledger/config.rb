@@ -13,7 +13,10 @@ module ShopifyLedger
 
     DEFAULT_API_READ_TIMEOUT = 10
 
-    attr_reader :database, :secret, :max_attempts, :api_attempts, :api_read_timeout, :path
+    MAX_WORKER_CONCURRENCY = 64
+
+    attr_reader :database, :secret, :max_attempts, :api_attempts, :api_read_timeout, :path,
+                :worker_concurrency, :worker_shop_concurrency
 
     def self.load
       read(ENV.fetch("SHOPIFY_LEDGER_CONFIG"))
@@ -45,6 +48,16 @@ module ShopifyLedger
       @api_read_timeout = data.fetch("api_read_timeout", DEFAULT_API_READ_TIMEOUT)
       unless @api_read_timeout.is_a?(Numeric) && @api_read_timeout.between?(0.05, 60)
         raise ArgumentError, "api_read_timeout must be a number of seconds from 0.05 to 60"
+      end
+      # Orders one worker process fetches at the same time, and how many of
+      # those slots a single shop can hold: half, unless configured.
+      @worker_concurrency = data.fetch("worker_concurrency", 1)
+      unless @worker_concurrency.is_a?(Integer) && @worker_concurrency.between?(1, MAX_WORKER_CONCURRENCY)
+        raise ArgumentError, "worker_concurrency must be an integer from 1 to #{MAX_WORKER_CONCURRENCY}"
+      end
+      @worker_shop_concurrency = data.fetch("worker_shop_concurrency", (@worker_concurrency / 2.0).ceil)
+      unless @worker_shop_concurrency.is_a?(Integer) && @worker_shop_concurrency.between?(1, @worker_concurrency)
+        raise ArgumentError, "worker_shop_concurrency must be an integer from 1 to worker_concurrency"
       end
       named = data.fetch("databases", {})
       unless named.is_a?(Hash) && named.all? { |name, path| name.is_a?(String) && path.is_a?(String) && !path.empty? }

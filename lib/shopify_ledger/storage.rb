@@ -110,6 +110,20 @@ module ShopifyLedger
       PAYMENT_DOMAIN
     ].freeze
 
+    # Lookups that must not slow down as delivery history grows. Table
+    # definitions identify a schema version; these are only added when missing.
+    INDEXES = {
+      # Finding an order's other deliveries, once per processed delivery.
+      "inbox_by_shop_order" => "CREATE INDEX IF NOT EXISTS inbox_by_shop_order ON inbox (shop, order_id)",
+      # Each shop's oldest unfinished delivery, for fair worker selection.
+      "inbox_unfinished_by_shop" => <<~SQL.chomp,
+        CREATE INDEX IF NOT EXISTS inbox_unfinished_by_shop ON inbox (shop, id, next_attempt_at)
+        WHERE processed = 0 AND parked_at IS NULL
+      SQL
+      # Claims left by workers that died, without reading the whole backlog.
+      "inbox_claimed" => "CREATE INDEX IF NOT EXISTS inbox_claimed ON inbox (id) WHERE claimed_by IS NOT NULL"
+    }.freeze
+
     def self.catalogs
       @catalogs ||= begin
         db = SQLite3::Database.new(":memory:")
@@ -129,6 +143,13 @@ module ShopifyLedger
       SQL
     end
 
+    def self.current?(db)
+      return false unless catalog(db) == catalogs.last
+
+      names = db.execute("SELECT name FROM sqlite_master WHERE type = 'index'").flatten
+      (INDEXES.keys - names).empty?
+    end
+
     # Webhooks keep the short default so a locked file returns 503 well within
     # Shopify's delivery timeout; background workers can afford to wait.
     def initialize(path, busy_timeout: 250)
@@ -137,12 +158,47 @@ module ShopifyLedger
     end
 
     def connect
-      db = SQLite3::Database.new(@path)
-      db.busy_timeout(@busy_timeout)
-      prepare_schema(db) unless self.class.catalog(db) == self.class.catalogs.last
+      db = open
       yield db
     ensure
       db&.close
+    end
+
+    # The caller closes this connection. Closing the last connection to a file
+    # folds the write-ahead log back in, so a busy process keeps one open.
+    def open
+      db = SQLite3::Database.new(@path)
+      db.busy_timeout(@busy_timeout)
+      prepare_schema(db) unless self.class.current?(db)
+      self.class.make_durable(db)
+      db
+    rescue StandardError
+      db&.close
+      raise
+    end
+
+    # Changes when another file is put at this path, such as a restored backup.
+    def identity
+      stat = File.stat(@path)
+      [stat.dev, stat.ino]
+    rescue Errno::ENOENT
+      nil
+    end
+
+    # Write-ahead logging flushes the disk once per commit, where a rollback
+    # journal needs several flushes. The flush must be requested: this SQLite
+    # build defaults write-ahead logs to synchronous = NORMAL, which skips it,
+    # so a power cut could drop deliveries that were already acknowledged.
+    def self.make_durable(db)
+      begin
+        db.get_first_value("PRAGMA journal_mode = WAL") unless db.get_first_value("PRAGMA journal_mode") == "wal"
+      rescue SQLite3::BusyException
+        nil # In use elsewhere. The rollback journal is as safe; a later open switches.
+      end
+      db.execute("PRAGMA synchronous = FULL")
+      # macOS fsync leaves data in the drive cache; these flush it. No effect on Linux.
+      db.execute("PRAGMA fullfsync = ON")
+      db.execute("PRAGMA checkpoint_fullfsync = ON")
     end
 
     private
@@ -154,7 +210,7 @@ module ShopifyLedger
         version = self.class.catalogs.index(self.class.catalog(db))
         raise ArgumentError, "incompatible Shopify ledger schema" unless version
 
-        MIGRATIONS.drop(version).flatten.each { |statement| db.execute(statement) }
+        [*MIGRATIONS.drop(version).flatten, *INDEXES.values].each { |statement| db.execute(statement) }
       end
     end
 

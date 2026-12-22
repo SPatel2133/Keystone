@@ -101,6 +101,9 @@ module ShopifyFixture
       response.status = code
       response["Content-Type"] = "application/json"
       response.body = body.is_a?(String) ? body : JSON.generate(body)
+    rescue WEBrick::HTTPStatus::BadRequest
+      # A killed worker can disconnect partway through sending its request.
+      raise
     rescue StandardError => error
       @mutex.synchronize { @validate << error.message }
       response.status = 500
@@ -161,7 +164,16 @@ module ShopifyFixture
       end
     end
 
-    def deliver(id, topic: "orders/updated", shop: ALPHA, payload: nil, signature: nil)
+    # A kept-alive connection, so a fast sender does not run out of local ports.
+    def connection
+      http = Net::HTTP.new("127.0.0.1", @webhook_port, nil)
+      http.open_timeout = 3
+      http.read_timeout = 5
+      http.max_retries = 0
+      http.start
+    end
+
+    def deliver(id, topic: "orders/updated", shop: ALPHA, payload: nil, signature: nil, connection: nil)
       payload ||= if topic == "refunds/create"
                     { order_id: 101, id: 501, admin_graphql_api_id: "gid://shopify/Refund/501" }
                   else
@@ -176,11 +188,14 @@ module ShopifyFixture
       request["X-Shopify-Shop-Domain"] = shop
       request["X-Shopify-Topic"] = topic
       request["X-Shopify-Webhook-Id"] = id if id
-      http = Net::HTTP.new("127.0.0.1", @webhook_port, nil)
-      http.open_timeout = 3
-      http.read_timeout = 5
-      http.max_retries = 0
-      http.start { |connection| connection.request(request) }.code.to_i
+      return connection.request(request).code.to_i if connection
+
+      http = self.connection
+      begin
+        http.request(request).code.to_i
+      ensure
+        http.finish if http.started?
+      end
     end
 
     def command(relative, *args, seam: nil)

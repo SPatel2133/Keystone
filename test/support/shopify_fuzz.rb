@@ -28,7 +28,7 @@ module ShopifyFuzz
     "deliver" => 18, "duplicate" => 6, "worker" => 16, "crash_before_commit" => 3, "crash_after_commit" => 3,
     "orphan_claim" => 3, "admin_fault" => 6, "mutate" => 16, "advance_time" => 5, "operator_retry" => 3,
     "reconcile" => 5, "reconcile_failing_page" => 3, "backup" => 1, "maintain" => 1, "complete_pending" => 4,
-    "admin_stale_read" => 3, "move_shop" => 3
+    "admin_stale_read" => 3, "move_shop" => 3, "drain" => 3
   }.freeze
   PROCESS_WEIGHTS = { "drain_processes" => 2, "kill_mid_fetch" => 2 }.freeze
 

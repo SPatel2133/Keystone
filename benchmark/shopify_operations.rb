@@ -1,10 +1,12 @@
 #!/usr/bin/env ruby
-# Measures worker selection and bin/shopify-status against a disposable inbox
-# with a large parked and processed history. Usage: ruby benchmark/shopify_operations.rb [ROWS]
+# Measures claiming a delivery and bin/shopify-status against a disposable inbox
+# with a large parked and processed history, then claiming with many shops
+# waiting. Usage: ruby benchmark/shopify_operations.rb [ROWS]
 require_relative "../lib/event_consumer/bundle"
 require_relative "../lib/shopify_ledger/config"
 require_relative "../lib/shopify_ledger/storage"
 require_relative "../lib/shopify_ledger/status"
+require_relative "../lib/shopify_ledger/worker"
 require "json"
 require "tmpdir"
 
@@ -16,6 +18,22 @@ def mean_ms(repeats)
   start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   repeats.times { yield }
   ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - start) / repeats * 1000).round(3)
+end
+
+def config_for(path, shops)
+  ShopifyLedger::Config.new({ "database" => path, "secret" => "x", "shops" => shops.to_h { |shop| [shop, { "token" => "t" }] } },
+                            File.dirname(path))
+end
+
+# The worker's own claim, rolled back so every repeat sees the same rows.
+def claim_ms(db, config)
+  worker = ShopifyLedger::Worker.new(config)
+  mean_ms(50) do
+    db.execute("BEGIN IMMEDIATE")
+    raise "nothing was claimed" unless worker.send(:claim, db, 1, []).size == 1
+
+    db.execute("ROLLBACK")
+  end
 end
 
 Dir.mktmpdir do |dir|
@@ -37,8 +55,19 @@ Dir.mktmpdir do |dir|
         mean_ms: mean_ms(50) { db.execute(sql, [now]) }
       }
     end
+    result["claim_mean_ms"] = claim_ms(db, config_for(path, [SHOP]))
   end
-  config = ShopifyLedger::Config.new({ "database" => path, "secret" => "x", "shops" => { SHOP => { "token" => "t" } } }, dir)
+  result["claim_mean_ms_by_shops_waiting"] = [1, 100, 1000, 5000].to_h do |count|
+    shops = Array.new(count) { |index| format("shop-%05d.myshopify.com", index) }
+    many = File.join(dir, "shops-#{count}.sqlite3")
+    ShopifyLedger::Storage.new(many).connect do |db|
+      db.transaction do
+        shops.each { |shop| db.execute("INSERT INTO inbox (shop, webhook_id, topic, order_id, received_at) VALUES (?, 'w', 'orders/updated', 'o', 1)", [shop]) }
+      end
+      [count, claim_ms(db, config_for(many, shops))]
+    end
+  end
+  config = config_for(path, [SHOP])
   result["status_report_mean_ms"] = mean_ms(5) { ShopifyLedger::Status.new(config).report([SHOP]) }
   puts JSON.pretty_generate(result)
 end

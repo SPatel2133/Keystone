@@ -42,7 +42,7 @@ module ShopifyFuzz
       # Two or three shops; order and transaction IDs repeat across them.
       @shops = SHOPS.first(shop_count)
       # Shops start in "main" and move between it and "eu".
-      @fixture.configure(shops: @shops, max_attempts: 3, api_read_timeout: TIMEOUT, databases: { "main" => File.basename(@fixture.database), "eu" => "eu.sqlite3" })
+      @fixture.configure(shops: @shops, max_attempts: 3, api_read_timeout: TIMEOUT, worker_concurrency: 1 + (orders % 6), databases: { "main" => File.basename(@fixture.database), "eu" => "eu.sqlite3" })
       @config_path = File.join(File.dirname(@fixture.database), "config.json")
       ENV["SHOPIFY_LEDGER_CONFIG"] = @config_path
       ENV["SHOPIFY_LEDGER_ALLOW_HTTP_LOOPBACK"] = "1"
@@ -138,6 +138,14 @@ module ShopifyFuzz
     def op_worker(a, *) = run_worker(a)
     def op_crash_before_commit(a, *) = run_worker(a, before_commit: -> { raise Crash })
     def op_crash_after_commit(a, *) = run_worker(a, after_commit: -> { raise Crash })
+
+    # Drains with parallel fetches, sometimes stopping at a limit.
+    def op_drain(a, _b, c)
+      limit = (c % 5) + 1 if (c % 2).zero?
+      counts = worker(database(a)).drain(limit: limit)
+      fail!("drain #{counts.inspect}") unless %w[idle limit].include?(counts["status"])
+      fail!("drain went past its limit: #{counts.inspect}") if limit && counts.values_at("processed", "retry", "parked").sum > limit
+    end
 
     # Moves a shop to the other database, sometimes crashing after the copy or the switch.
     def op_move_shop(a, _b, c)
