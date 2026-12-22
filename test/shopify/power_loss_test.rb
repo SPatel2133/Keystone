@@ -51,7 +51,7 @@ class ShopifyPowerLossTest < Minitest::Test
     Dir.mktmpdir do |directory|
       program = File.join(directory, "settings.rb")
       File.write(program, script)
-      stdout, stderr, status = Open3.capture3(CrashHarness::CLEAN_ENV.merge("RUBYLIB" => nil), RbConfig.ruby, program,
+      stdout, stderr, status = Open3.capture3(CrashHarness::CLEAN_ENV, RbConfig.ruby, program,
                                               File.join(directory, "ledger.sqlite3"), File.join(directory, "eu.sqlite3"))
       assert status.success?, stderr
       assert_equal [%(["wal", 2, 1, 1])] * 3, stdout.lines(chomp: true)
