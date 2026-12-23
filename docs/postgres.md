@@ -53,6 +53,9 @@ bin/shopify-pg-worker deliveries retry SHOP WEBHOOK_ID
   attempt. Data PostgreSQL refuses does use one, so a bad delivery is eventually
   parked and never blocks the rest. A drain stops after five database failures in a
   row.
+- **A restart** needs nothing from you. Webhook servers answer 503 while the database is
+  down, and they, `--watch` workers and the exporter connect again once it is back. A
+  webhook that arrives to a dead connection is saved over a new one, not refused.
 - **Not covered:** a network that goes silent without closing the connection is only
   noticed by TCP keepalives, and a commit waiting for a synchronous standby that is
   down cannot be timed out.

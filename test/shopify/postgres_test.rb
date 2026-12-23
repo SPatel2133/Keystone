@@ -764,14 +764,16 @@ class ShopifyPostgresTest < Minitest::Test
     end
   end
 
+  # The server finds its connection gone only when it uses it. The webhook that
+  # finds out is saved over a new one, not refused.
   def test_webhook_ingest_reconnects_after_the_database_drops_its_connection
     ShopifyFixture.run do |run|
       ENV["SHOPIFY_LEDGER_INBOX"] = "postgres"
       run.with_endpoint do
         assert_equal 200, run.deliver("before")
         cut_connections
-        assert_equal 503, run.deliver("during"), "the delivery is not acknowledged, so Shopify retries it"
         assert_equal 200, run.deliver("during")
+        assert_equal 200, run.deliver("during"), "sent again, it is still stored once"
         assert_equal 200, run.deliver("after")
       end
       assert_equal [["before"], ["during"], ["after"]], @db.execute("SELECT webhook_id FROM inbox ORDER BY id")

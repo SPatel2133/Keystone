@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: keystone
+  labels:
+    # Refuses any pod that runs as root or asks for extra powers.
+    pod-security.kubernetes.io/enforce: restricted

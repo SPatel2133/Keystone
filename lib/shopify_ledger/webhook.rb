@@ -34,22 +34,7 @@ module ShopifyLedger
     end
 
     def self.run(after_commit: nil)
-      STDOUT.sync = true
-      port = Integer(ENV.fetch("SHOPIFY_LEDGER_PORT", "9292"), 10)
-      raise ArgumentError, "SHOPIFY_LEDGER_PORT must be between 0 and 65535" unless port.between?(0, 65_535)
-
-      handler = new(Config.load, after_commit: after_commit)
-      config = handler.config
-      signals = Thread::Queue.new
-      %w[INT TERM].each { |signal| Signal.trap(signal) { signals << signal } }
-      server = Server.new(handler, port: port, request_timeout: config.request_timeout,
-                                   max_connections: config.max_connections,
-                                   shutdown_timeout: config.shutdown_timeout, stop_on: signals,
-                                   on_start: -> { puts "READY #{server.port}" })
-      Log.write_in_background!
-      server.start
-    ensure
-      Log.flush(1)
+      Server.run(new(Config.load, after_commit: after_commit), port_variable: "SHOPIFY_LEDGER_PORT", default_port: 9292)
     end
 
     def call(request, response, notes, connection)

@@ -1,0 +1,72 @@
+# Keystone on a disposable local cluster, with everything around it: PostgreSQL,
+# a simulated Shopify, Prometheus and Grafana. bin/kubernetes-demo applies this.
+# The passwords and tokens here are made up and open nothing.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: keystone
+labels:
+  - pairs: {app.kubernetes.io/part-of: keystone}
+    includeTemplates: true
+resources:
+  - ../base
+  - postgres.yaml
+  - shopify.yaml
+  - prometheus.yaml
+  - grafana.yaml
+images:
+  - {name: keystone, newTag: demo}
+  - {name: keystone-shopify, newTag: demo}
+secretGenerator:
+  - name: keystone
+    files: [config.json]
+    literals:
+      - postgres-url=postgres://ledger:demo-only@postgres:5432/ledger
+      - postgres-password=demo-only
+configMapGenerator:
+  - name: prometheus
+    files: [prometheus-config.yaml, alerts.yaml]
+  - name: grafana-provisioning
+    files: [grafana-datasource.yaml, grafana-dashboards.yaml]
+  - name: grafana-dashboards
+    files: [dashboards/keystone.json]
+patches:
+  # Workers reach Shopify at the shop's own domain over HTTPS, as they would for
+  # real. Here that name leads to the simulator, and its certificate is trusted.
+  - target: {kind: Deployment, name: worker}
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: worker}
+      spec:
+        template:
+          spec:
+            hostAliases:
+              - ip: 10.96.0.80
+                hostnames: [keystone-demo-north.myshopify.com, keystone-demo-south.myshopify.com]
+            containers:
+              - name: worker
+                env: [{name: SSL_CERT_FILE, value: /etc/shopify-ca/ca.crt}]
+                volumeMounts: [{name: shopify-ca, mountPath: /etc/shopify-ca, readOnly: true}]
+            volumes:
+              - name: shopify-ca
+                secret: {secretName: shopify-tls, items: [{key: ca.crt, path: ca.crt}]}
+  - target: {kind: CronJob, name: reconcile}
+    patch: |
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata: {name: reconcile}
+      spec:
+        jobTemplate:
+          spec:
+            template:
+              spec:
+                hostAliases:
+                  - ip: 10.96.0.80
+                    hostnames: [keystone-demo-north.myshopify.com, keystone-demo-south.myshopify.com]
+                containers:
+                  - name: reconcile
+                    env: [{name: SSL_CERT_FILE, value: /etc/shopify-ca/ca.crt}]
+                    volumeMounts: [{name: shopify-ca, mountPath: /etc/shopify-ca, readOnly: true}]
+                volumes:
+                  - name: shopify-ca
+                    secret: {secretName: shopify-tls, items: [{key: ca.crt, path: ca.crt}]}

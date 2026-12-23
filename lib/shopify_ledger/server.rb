@@ -1,3 +1,4 @@
+require "ipaddr"
 require "json"
 require "webrick"
 require_relative "deadlines"
@@ -12,6 +13,9 @@ module ShopifyLedger
   # notes about the exchange and the connection. It must read the whole body before it
   # answers on a connection that stays open.
   class Server < WEBrick::HTTPServer
+    # Reachable only from this machine, unless a setting says otherwise.
+    LOOPBACK = "127.0.0.1".freeze
+
     # WEBrick's own messages, kept in the same one-line format.
     class Messages
       def <<(text) = Log.event("server_error", detail: text.to_s.strip)
@@ -19,8 +23,8 @@ module ShopifyLedger
 
     # The server stops when something is pushed to the stop_on queue, which is
     # safe to do from a signal handler.
-    def initialize(handler, port:, request_timeout:, max_connections:, shutdown_timeout:, stop_on:, on_start:)
-      super(BindAddress: "127.0.0.1", Port: port, AccessLog: [], ServerSoftware: "shopify-ledger",
+    def initialize(handler, port:, request_timeout:, max_connections:, shutdown_timeout:, stop_on:, on_start:, address: LOOPBACK)
+      super(BindAddress: address, Port: port, AccessLog: [], ServerSoftware: "shopify-ledger",
             Logger: WEBrick::Log.new(Messages.new, WEBrick::Log::ERROR),
             RequestTimeout: request_timeout, MaxClients: max_connections,
             StartCallback: -> { listen_for_stop(stop_on, on_start) })
@@ -30,6 +34,28 @@ module ShopifyLedger
       @deadlines = Deadlines.new
       @metrics = handler.metrics
       @metrics.connections = -> { @deadlines.size }
+    end
+
+    # Runs a handler until SIGINT or SIGTERM, on the address in
+    # SHOPIFY_LEDGER_BIND and the port in the named variable.
+    def self.run(handler, port_variable:, default_port:)
+      STDOUT.sync = true
+      port = Integer(ENV.fetch(port_variable, default_port.to_s), 10)
+      raise ArgumentError, "#{port_variable} must be between 0 and 65535" unless port.between?(0, 65_535)
+
+      address = IPAddr.new(ENV.fetch("SHOPIFY_LEDGER_BIND", LOOPBACK)).to_s
+      config = handler.config
+      signals = Thread::Queue.new
+      %w[INT TERM].each { |signal| Signal.trap(signal) { signals << signal } }
+      server = new(handler, address: address, port: port, request_timeout: config.request_timeout,
+                            max_connections: config.max_connections, shutdown_timeout: config.shutdown_timeout,
+                            stop_on: signals, on_start: -> { puts "READY #{server.port}" })
+      Log.write_in_background!
+      server.start
+    rescue IPAddr::Error
+      raise ArgumentError, "SHOPIFY_LEDGER_BIND must be an IP address"
+    ensure
+      Log.flush(1)
     end
 
     def port = listeners.fetch(0).addr.fetch(1)

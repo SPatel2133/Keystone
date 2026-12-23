@@ -6,15 +6,18 @@ GEM
     mini_portile2 (2.8.9)
     minitest (5.27.0)
     pg (1.7.0)
+    pg (1.7.0-aarch64-linux)
     pg (1.7.0-arm64-darwin)
     pg (1.7.0-x86_64-linux)
     sqlite3 (2.10.2)
       mini_portile2 (~> 2.8.0)
+    sqlite3 (2.10.2-aarch64-linux-gnu)
     sqlite3 (2.10.2-arm64-darwin)
     sqlite3 (2.10.2-x86_64-linux-gnu)
     webrick (1.9.2)
 
 PLATFORMS
+  aarch64-linux
   arm64-darwin
   ruby
   x86_64-linux

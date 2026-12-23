@@ -1,0 +1,9 @@
+# Only what the images use is sent to Docker, so nothing private can end up in one.
+*
+!Gemfile
+!Gemfile.lock
+!.ruby-version
+!LICENSE
+!bin
+!lib
+!test/kubernetes

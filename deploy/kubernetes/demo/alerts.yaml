@@ -1,0 +1,31 @@
+# What is worth waking someone for. docs/operations.md says what each one means.
+groups:
+  - name: keystone
+    rules:
+      - alert: WebhooksRefused
+        expr: sum(rate(shopify_webhook_responses_total{route="webhooks", status=~"4.."}[5m])) > 0
+        for: 5m
+        annotations: {summary: "Webhooks are being refused, for example because the client secret is wrong."}
+      - alert: WebhooksNotSaved
+        expr: >-
+          sum(rate(shopify_webhook_responses_total{route="webhooks", status="503"}[5m]))
+          / sum(rate(shopify_webhook_responses_total{route="webhooks"}[5m])) > 0.05
+        for: 2m
+        annotations: {summary: "More than 5% of webhooks cannot be saved. Shopify will send them again."}
+      - alert: NoWebhookServer
+        expr: absent(up{app="webhook"} == 1)
+        for: 1m
+        annotations: {summary: "No webhook server is running."}
+      - alert: LedgerUnreadable
+        expr: absent(up{app="exporter"} == 1)
+        for: 2m
+        annotations: {summary: "The ledger's state cannot be read, so the alerts below cannot fire."}
+      - alert: WebhooksWaiting
+        expr: max by (shop) (shopify_ledger_oldest_pending_delivery_age_seconds) > 900
+        annotations: {summary: "A webhook has waited more than 15 minutes to be processed."}
+      - alert: WebhooksParked
+        expr: max by (shop) (shopify_ledger_deliveries{state="parked"}) > 0
+        annotations: {summary: "An order failed too many times and needs a person to look at it."}
+      - alert: ReconciliationOverdue
+        expr: max by (shop) (shopify_ledger_reconciliation_checkpoint_age_seconds) > 7200
+        annotations: {summary: "Missed webhooks have not been looked for in two hours."}

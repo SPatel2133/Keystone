@@ -43,8 +43,10 @@ bin/shopify-webhook
 ```
 
 The service listens on IPv4 localhost at port 9292 by default. Set
-`SHOPIFY_LEDGER_PORT` to change it. SIGTERM answers every webhook already
-received, then stops.
+`SHOPIFY_LEDGER_PORT` to change the port. Set `SHOPIFY_LEDGER_BIND` to another IP
+address, such as `0.0.0.0`, only when something else keeps outsiders away from
+`/healthz` and `/metrics`, as in [Kubernetes](kubernetes.md). SIGTERM answers every
+webhook already received, then stops.
 
 It needs an HTTPS proxy in front. The proxy should:
 - forward only `POST /webhooks`. `/healthz` and `/metrics` are for you, not the internet;

@@ -1,0 +1,15 @@
+# Keystone itself: what a real deployment and the demo share. It needs a Secret
+# named keystone with two keys, config.json and postgres-url, and a PostgreSQL
+# server. See docs/kubernetes.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: keystone
+labels:
+  - pairs: {app.kubernetes.io/part-of: keystone}
+    includeTemplates: true
+resources:
+  - namespace.yaml
+  - webhook.yaml
+  - worker.yaml
+  - exporter.yaml
+  - reconcile.yaml

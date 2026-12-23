@@ -1,0 +1,53 @@
+#!/usr/bin/env ruby
+# Runs Keystone on a disposable Kubernetes cluster on this machine. It needs
+# Docker, kind and kubectl. See docs/kubernetes.md.
+require "optparse"
+require_relative "../test/kubernetes/survival"
+
+USAGE = <<~TEXT.freeze
+  usage: bin/kubernetes-demo up          create the cluster, or update Keystone on it
+         bin/kubernetes-demo test        send orders, kill containers and check the totals
+           [--lose-machine] [--seconds N] [--rate N] [--seed N] [--json FILE]
+         bin/kubernetes-demo dashboard   show Grafana at http://localhost:3000 until Ctrl-C
+         bin/kubernetes-demo down        delete the cluster and everything in it
+TEXT
+
+STDOUT.sync = true
+begin
+  case ARGV
+  in ["up"]
+    DemoCluster.up
+    puts "Keystone is running. Next: bin/kubernetes-demo dashboard, and in another terminal, bin/kubernetes-demo test"
+  in ["test", *options]
+    settings = {}
+    file = nil
+    OptionParser.new do |parser|
+      parser.on("--seconds N", Integer) { |value| settings[:seconds] = value }
+      parser.on("--rate N", Integer) { |value| settings[:rate] = value }
+      parser.on("--seed N", Integer) { |value| settings[:seed] = value }
+      parser.on("--lose-machine") { settings[:lose_machine] = true }
+      parser.on("--json FILE") { |value| file = value }
+    end.parse!(options)
+    abort USAGE unless options.empty?
+
+    result = SurvivalTest.new(**settings).run
+    File.write(file, "#{JSON.pretty_generate(result)}\n") if file
+    exit result.fetch(:passed)
+  in ["dashboard"]
+    DemoCluster.save_access
+    puts "Grafana is at http://localhost:3000 until you press Ctrl-C"
+    %w[INT TERM].each { |signal| Signal.trap(signal) { exit } }
+    # The connection ends when Grafana is replaced, so it is made again.
+    loop do
+      system("kubectl", "--kubeconfig", DemoCluster.access_file, "--namespace", DemoCluster::NAME,
+             "port-forward", "--address", "127.0.0.1", "service/grafana", "3000:80", out: File::NULL, err: File::NULL)
+      sleep 1
+    end
+  in ["down"]
+    DemoCluster.down
+  else
+    abort USAGE
+  end
+rescue DemoCluster::Failed, OptionParser::ParseError => error
+  abort "kubernetes-demo: #{error.message}"
+end

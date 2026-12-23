@@ -3,6 +3,39 @@
 Every recorded run, newest release first. Each section says what was run, on what, and what
 it does not show.
 
+## On Kubernetes
+
+MacBook Air, Apple M5 (16 GiB). Colima 0.10.3 gave Docker 4 processors and 6 GB, and kind 0.33.0
+ran Kubernetes 1.37.0 on three machines, each a container. PostgreSQL 16 ran in the cluster, and
+Shopify is [the simulator](test/kubernetes/shopify_simulator.rb).
+
+- **`bin/kubernetes-demo test` passed seven times.** Seed 1 took 50 orders a second and seeds 2
+  to 7 took 40: 40,500 orders in all. 55 containers were killed with SIGKILL. All 48,238
+  confirmed webhooks were stored, none of the 10,391 sent during rolling updates failed, nothing was
+  parked, and both shops' payments, sales, refunds and net equalled Shopify's every time: 48,639
+  payments, $4,637,809.93 net. Reconciliation added 261 payments whose webhooks had been lost on
+  purpose. The Mac slept for three minutes in the middle of seed 3, which still passed.
+- **Three of them (seeds 4, 5 and 7) also switched off a machine** for two minutes. Its work was running
+  on the other one after 73 to 90 s. In seed 4 both workers had been on that machine, so the slowest
+  order took 130 s. Copies now spread across machines better, and seeds 5 and 7 took 75 and 52 s.
+- **After PostgreSQL was killed,** the longest time without a saved webhook was 12.8, 1.6, 13.9, 22.1, 58.7, 1.7, 1.7 s,
+  in order. Kubernetes waits longer before each restart of a container that keeps dying, and seeds 1
+  to 5 kept killing the same one. The last two, from the finished version, start with new containers.
+- **The first run failed,** and showed a real fault. Two of the three webhook servers refused every
+  webhook from the moment PostgreSQL was killed: 11,308 refusals, with 70 webhooks still waiting a
+  minute after it was back. The driver's `reset` closes a connection for good when it fails.
+  `postgres_outage_test.rb` failed for the server, the worker and the exporter before the fix and
+  passes after it.
+- **A later run failed one check:** 3 of 1,429 webhooks were refused during the rolling update, one by
+  each server that had been connected when the test replaced PostgreSQL. A dead connection only
+  shows itself when it is used. The webhook is now saved over a new one, and the check passes.
+- **Three runs were thrown away** because the Mac was asleep for most of them, with the lid closed.
+  Webhooks that were waiting were delivered after it woke.
+- **Tests.** `bin/shopify-check` with PostgreSQL passed 341 runs / 5,883 assertions with no skips in
+  63 s, and `bin/check` passed 29 / 483.
+- **What this does not show.** One computer, so no real network between the machines, no cloud
+  provider and one copy of PostgreSQL. Containers were killed, not the power.
+
 ## Scale and recovery, measured
 
 Apple M5 (16 GiB), Ruby 3.4.13, SQLite 3.54.1, PostgreSQL 16.16 on the same Mac, with the
