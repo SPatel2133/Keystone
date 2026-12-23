@@ -1,0 +1,52 @@
+# Reports the ledger's state to Prometheus: waiting, failing and parked webhooks,
+# recorded payments and how recent the last reconciliation is.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: exporter
+  labels: {app: exporter}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: exporter}
+  template:
+    metadata:
+      labels: {app: exporter, scrape: "true"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: exporter
+          image: keystone
+          command: [bin/shopify-exporter]
+          env:
+            - {name: SHOPIFY_LEDGER_BIND, value: 0.0.0.0}
+            - {name: SHOPIFY_LEDGER_INBOX, value: postgres}
+            - {name: SHOPIFY_LEDGER_CONFIG, value: /etc/keystone/config.json}
+            - name: SHOPIFY_LEDGER_POSTGRES_URL
+              valueFrom:
+                secretKeyRef: {name: keystone, key: postgres-url}
+          ports:
+            - {name: http, containerPort: 9293}
+          readinessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 2
+          livenessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 192Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/keystone, readOnly: true}
+      volumes:
+        - name: config
+          secret:
+            secretName: keystone
+            items: [{key: config.json, path: config.json}]

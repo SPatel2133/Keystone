@@ -1,0 +1,49 @@
+# Finds orders whose webhooks never arrived. A run that is killed picks up where
+# it stopped, so a missed or failed run only delays the repair.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: reconcile
+  labels: {app: reconcile}
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 840
+      template:
+        metadata:
+          labels: {app: reconcile}
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: reconcile
+              image: keystone
+              command: [bin/shopify-pg-worker, reconcile, --all]
+              env:
+                - {name: SHOPIFY_LEDGER_CONFIG, value: /etc/keystone/config.json}
+                - name: SHOPIFY_LEDGER_POSTGRES_URL
+                  valueFrom:
+                    secretKeyRef: {name: keystone, key: postgres-url}
+              resources:
+                requests: {cpu: 50m, memory: 96Mi}
+                limits: {memory: 256Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: config, mountPath: /etc/keystone, readOnly: true}
+          volumes:
+            - name: config
+              secret:
+                secretName: keystone
+                items: [{key: config.json, path: config.json}]

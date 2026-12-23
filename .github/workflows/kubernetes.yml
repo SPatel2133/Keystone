@@ -1,0 +1,38 @@
+name: Kubernetes
+
+# Puts Keystone on a real cluster, kills its containers while orders arrive and
+# compares the ledger with what Shopify knows. See docs/kubernetes.md.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  survive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      KIND: https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+      KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+      - name: Install kind
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kind" "$KIND"
+          echo "$KIND_SHA256  $RUNNER_TEMP/kind" | sha256sum --check
+          sudo install "$RUNNER_TEMP/kind" /usr/local/bin/kind
+      - run: bin/kubernetes-demo up
+      - run: bin/kubernetes-demo test --json "$RUNNER_TEMP/result.json"
+      - name: Show what the containers said
+        if: failure()
+        run: |
+          kind export kubeconfig --name keystone
+          kubectl -n keystone get pods -o wide
+          kubectl -n keystone get events --sort-by=.lastTimestamp | tail -40
+          for app in webhook worker exporter shopify postgres; do
+            echo "=== $app"
+            kubectl -n keystone logs -l "app=$app" --tail=40 --prefix || true
+          done

@@ -1,0 +1,65 @@
+# The simulated Shopify. See test/kubernetes/shopify_simulator.rb.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shopify
+  labels: {app: shopify}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: shopify}
+  template:
+    metadata:
+      labels: {app: shopify}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {kubernetes.io/hostname: keystone-worker}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: shopify
+          image: keystone-shopify
+          env:
+            - {name: SHOPIFY_LEDGER_CONFIG, value: /etc/keystone/config.json}
+            - {name: SHOPIFY_TLS, value: /etc/shopify-tls}
+            - {name: WEBHOOK_URL, value: "http://webhook/webhooks"}
+          ports:
+            - {name: admin-api, containerPort: 8443}
+            - {name: control, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /healthz, port: control}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 250m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/keystone, readOnly: true}
+            - {name: tls, mountPath: /etc/shopify-tls, readOnly: true}
+      volumes:
+        - name: config
+          secret:
+            secretName: keystone
+            items: [{key: config.json, path: config.json}]
+        - name: tls
+          secret:
+            secretName: shopify-tls
+            items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shopify
+  labels: {app: shopify}
+spec:
+  # Fixed, because the workers' host names point at it.
+  clusterIP: 10.96.0.80
+  selector: {app: shopify}
+  ports:
+    - {name: admin-api, port: 443, targetPort: admin-api}
+    - {name: control, port: 8080, targetPort: control}

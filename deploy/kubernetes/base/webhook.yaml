@@ -1,0 +1,90 @@
+# Receives Shopify's webhooks and saves each one before answering 200.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webhook
+  labels: {app: webhook}
+spec:
+  replicas: 3
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app: webhook}
+  template:
+    metadata:
+      labels: {app: webhook, scrape: "true"}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - topologyKey: kubernetes.io/hostname
+          maxSkew: 1
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: webhook}
+      # A machine that stops answering is replaced after half a minute, not five.
+      tolerations:
+        - {key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30}
+        - {key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: webhook
+          image: keystone
+          command: [bin/shopify-webhook]
+          env:
+            - {name: SHOPIFY_LEDGER_BIND, value: 0.0.0.0}
+            - {name: SHOPIFY_LEDGER_INBOX, value: postgres}
+            - {name: SHOPIFY_LEDGER_CONFIG, value: /etc/keystone/config.json}
+            - name: SHOPIFY_LEDGER_POSTGRES_URL
+              valueFrom:
+                secretKeyRef: {name: keystone, key: postgres-url}
+          ports:
+            - {name: http, containerPort: 9292}
+          # Only whether the server accepts connections. Asking /healthz, which
+          # checks the database, would take every pod out of service at once
+          # after a database restart, and for a minute longer than needed.
+          readinessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 2
+          livenessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 10
+          lifecycle:
+            # New connections stop arriving before the server stops accepting them.
+            preStop:
+              sleep: {seconds: 5}
+          resources:
+            requests: {cpu: 100m, memory: 96Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/keystone, readOnly: true}
+      volumes:
+        - name: config
+          secret:
+            secretName: keystone
+            items: [{key: config.json, path: config.json}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: webhook
+spec:
+  selector: {app: webhook}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+# Draining a machine for maintenance takes one webhook server at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: webhook
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: webhook}

@@ -1,0 +1,10 @@
+{
+  "database": "/tmp/unused.sqlite3",
+  "secret": "demo-only-client-secret",
+  "worker_concurrency": 32,
+  "api_read_timeout": 2,
+  "shops": {
+    "keystone-demo-north.myshopify.com": { "token": "demo-only-token-north" },
+    "keystone-demo-south.myshopify.com": { "token": "demo-only-token-south" }
+  }
+}
