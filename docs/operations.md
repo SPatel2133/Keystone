@@ -50,7 +50,11 @@ bin/shopify-audit example.myshopify.com --order gid://shopify/Order/101
 delivery and 503 when it cannot. `GET /metrics` returns Prometheus text: responses
 by status and reason, acknowledgment times, how many webhooks each commit stored,
 open connections, and requests signed with an old secret. `bin/shopify-status
---prometheus` covers the ledger itself.
+--prometheus` covers the ledger itself. `bin/shopify-exporter` serves that same text
+at `/metrics` on port 9293 (`SHOPIFY_LEDGER_EXPORTER_PORT`), for a scraper that cannot
+run a command. It answers 503 when it cannot read the ledger. A
+[Grafana dashboard](../deploy/kubernetes/demo/dashboards/keystone.json) and
+[alert rules](../deploy/kubernetes/demo/alerts.yaml) use both pages.
 
 Every response is also one JSON line on stderr, with the status, reason, shop,
 webhook ID and duration. Bodies, signatures and secrets are never logged.

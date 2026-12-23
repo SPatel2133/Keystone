@@ -17,6 +17,10 @@ require_relative "../support/shopify_postgres_port"
   # The PostgreSQL status command takes several shops; see the override below.
   "status_test" => [:ShopifyStatusTest, %i[test_status_surfaces_unreadable_totals_and_rejects_bad_arguments]],
   "audit_test" => [:ShopifyAuditTest, []],
+  # The rest is about SQLite's file, or about no database at all.
+  "exporter_test" => [:ShopifyExporterTest, %i[test_a_ledger_it_cannot_read_is_an_error_and_not_an_empty_report
+                                               test_servers_listen_only_on_this_machine_unless_told_otherwise
+                                               test_a_listen_address_that_is_not_an_address_is_refused]],
   # The PostgreSQL status command takes several shops, so this usage check differs.
   "fleet_test" => [:ShopifyFleetTest, %i[test_status_exposes_prometheus_counts_without_money]],
   "recovery_regression_test" => [:ShopifyRecoveryRegressionTest, []],
