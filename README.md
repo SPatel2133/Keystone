@@ -19,6 +19,9 @@ PostgreSQL.
   confirming 21,257 webhooks. None was lost or stored twice.
 - **Power cuts.** The database log was cut at 2,628 points. Every webhook
   confirmed before the cut was still there. No real plug was pulled.
+- **A Kubernetes cluster.** Servers, workers, the database and a whole machine were killed
+  while orders arrived. All 48,238 confirmed webhooks were saved, and both shops' totals
+  matched to the cent.
 - **Random trouble.** A fuzzer mixes crashes, API faults, duplicates and missed
   webhooks, and checks every step against a model.
 
@@ -48,6 +51,14 @@ bin/shopify-demo
 The demo records a $100 sale, then kills a worker before and after it saves a
 $25 refund. Both times the total ends at $75. To run it for a real shop, see
 [Running Keystone](docs/running.md).
+
+## On Kubernetes
+
+One command puts Keystone on a disposable cluster on your own computer, with a Grafana
+dashboard. Another sends it orders while it kills servers, workers and the database, then
+checks every total. GitHub runs the same test on every push. [How to run it](docs/kubernetes.md).
+
+![The dashboard during the test. Each dotted line is a kill, and every graph recovers](docs/grafana.png)
 
 ## How it works
 
@@ -98,6 +109,7 @@ transaction ID. So duplicates, reordering and retries cannot change the total.
 | [Operating the ledger](docs/operations.md) | Health, metrics, backup, restore and moving shops |
 | [What counts as money](docs/payments.md) | Payment kinds, statuses and currencies |
 | [PostgreSQL](docs/postgres.md) | Workers on several machines |
+| [Kubernetes](docs/kubernetes.md) | Running every part in a cluster, and what happens when parts die |
 | [Architecture](docs/architecture.md) and [design decisions](docs/decisions.md) | How it fits together, and why |
 | [How it is tested](docs/testing.md) and [measured](docs/benchmarks.md) | The fuzzer, the real store and the benchmarks |
 | [Verification log](VERIFICATION.md) | Every recorded run, including what failed |

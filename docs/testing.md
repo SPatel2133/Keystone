@@ -97,3 +97,12 @@ On a failure, the run is shrunk by dropping operations one at a time and
 written to `tmp/fuzz-failure-SEED.json`. `bin/shopify-fuzz --replay FILE`
 replays it. `bin/shopify-check` runs fixed seeds: 25 runs × 200 steps in
 process and 3 runs × 60 steps with processes.
+
+## On a Kubernetes cluster
+
+`bin/kubernetes-demo test` sends orders to Keystone on a real cluster while it replaces and
+kills servers, workers and PostgreSQL, then compares the ledger with the simulated Shopify.
+GitHub runs it on every push. [Kubernetes](kubernetes.md) says how to run it and what it
+found. `bin/shopify-check` covers what can be checked without a cluster: that the dashboard
+and alerts only use numbers Keystone reports, that no container has powers it does not
+need, and that each program gets long enough to finish when it is told to stop.
