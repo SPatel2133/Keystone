@@ -7,7 +7,7 @@ require_relative "../test/kubernetes/survival"
 USAGE = <<~TEXT.freeze
   usage: bin/kubernetes-demo up          create the cluster, or update Keystone on it
          bin/kubernetes-demo test        send orders, kill containers and check the totals
-           [--seconds N] [--rate N] [--seed N] [--json FILE]
+           [--lose-machine] [--seconds N] [--rate N] [--seed N] [--json FILE]
          bin/kubernetes-demo dashboard   show Grafana at http://localhost:3000 until Ctrl-C
          bin/kubernetes-demo down        delete the cluster and everything in it
 TEXT
@@ -25,6 +25,7 @@ begin
       parser.on("--seconds N", Integer) { |value| settings[:seconds] = value }
       parser.on("--rate N", Integer) { |value| settings[:rate] = value }
       parser.on("--seed N", Integer) { |value| settings[:seed] = value }
+      parser.on("--lose-machine") { settings[:lose_machine] = true }
       parser.on("--json FILE") { |value| file = value }
     end.parse!(options)
     abort USAGE unless options.empty?

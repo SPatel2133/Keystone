@@ -22,6 +22,9 @@ spec:
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels: {app: webhook}
+          # Without this, pods that a rolling update is about to remove count too,
+          # and the new ones can all end up on one machine.
+          matchLabelKeys: [pod-template-hash]
       # A machine that stops answering is replaced after half a minute, not five.
       tolerations:
         - {key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30}

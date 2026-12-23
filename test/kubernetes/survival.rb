@@ -6,18 +6,24 @@ require_relative "cluster"
 # lets reconciliation look for the webhooks that Shopify lost, and compares the
 # ledger with what Shopify knows, to the cent.
 class SurvivalTest
-  # Spread evenly over the time given. PostgreSQL's second restart would wait
-  # longer than the first, so it is killed once.
+  # Spread evenly over the time given. PostgreSQL is killed once, because
+  # Kubernetes would restart it a second time only after a wait.
   KILLS = %w[webhook worker webhook postgres worker webhook worker webhook].freeze
   UPDATE_SECONDS = 30
-  # A killed worker's claims last this long, and then its orders are fetched again.
+  # Long enough for a killed worker's claims to run out and its orders to be
+  # fetched again.
   PATIENCE = 180
+  # The machine that runs Keystone and nothing else. Kubernetes gives up on it
+  # after about 50 s, and moves its work half a minute later.
+  MACHINE = "keystone-worker2".freeze
+  MACHINE_SECONDS = 120
 
-  def initialize(seconds: 60, rate: 40, seed: 1)
+  def initialize(seconds: 60, rate: 40, seed: 1, lose_machine: false)
     @seconds = seconds
     @rate = rate
     @random = Random.new(seed)
     @seed = seed
+    @lose_machine = lose_machine
     @checks = []
     @killed = Hash.new(0)
   end
@@ -29,18 +35,24 @@ class SurvivalTest
     update = traffic(UPDATE_SECONDS, lose: 0) { replace_servers }
     puts "Killing containers for #{@seconds} s while #{@rate} orders a second arrive"
     kills = traffic(@seconds, lose: 0.02) { kill_containers }
+    phases = { "rolling_update" => update, "kills" => kills }
+    phases["machine_lost"] = lose_machine if @lose_machine
     caught_up = drain
     repaired = reconcile
-    compare(update, kills, repaired)
-    report(update, kills, caught_up, repaired)
+    compare(phases, repaired)
+    report(phases, caught_up, repaired)
   end
 
   private
 
-  # A new simulator has no orders yet, and the ledger is emptied to match.
+  # A new simulator has no orders yet, and the ledger is emptied to match. The
+  # containers are new too: Kubernetes makes one that keeps dying wait longer
+  # before each restart, so an earlier test would slow this one down.
   def start_empty
-    DemoCluster.kubectl("rollout", "restart", "deployment/shopify")
-    DemoCluster.ready("deployment/shopify")
+    DemoCluster.kubectl("delete", "pod", "postgres-0")
+    DemoCluster.ready("statefulset/postgres")
+    DemoCluster.kubectl("rollout", "restart", "deployment/shopify", "deployment/worker")
+    %w[shopify worker].each { |name| DemoCluster.ready("deployment/#{name}") }
     tables = DemoCluster.sql("SELECT string_agg(quote_ident(tablename), ', ') FROM pg_tables " \
                              "WHERE schemaname = 'public' AND tablename <> 'schema_migrations'").strip
     DemoCluster.sql("TRUNCATE #{tables}")
@@ -90,6 +102,29 @@ class SurvivalTest
     end
   end
 
+  # Stops the machine dead, with everything on it, and brings it back at the end.
+  def lose_machine
+    puts "Turning off one of the two machines that run Keystone while #{@rate} orders a second arrive"
+    traffic(MACHINE_SECONDS, lose: 0) do
+      sleep 5
+      gone = %w[webhook worker].sum { |app| DemoCluster.pods(app).count { |pod| pod.dig("spec", "nodeName") == MACHINE } }
+      DemoCluster.run("docker", "kill", MACHINE)
+      note("Turned off a machine")
+      say("turned off #{MACHINE}, which ran #{gone} of the five webhook servers and workers")
+      sleep 1 until %w[webhook worker].all? { |app| running_elsewhere(app) >= { "webhook" => 3, "worker" => 2 }.fetch(app) } || now - @began > MACHINE_SECONDS
+      say("the other machine runs #{running_elsewhere("webhook")} webhook servers and #{running_elsewhere("worker")} workers")
+    end
+  ensure
+    DemoCluster.run("docker", "start", MACHINE)
+    DemoCluster.kubectl("wait", "--for=condition=Ready", "node/#{MACHINE}", "--timeout=120s")
+  end
+
+  def running_elsewhere(app)
+    DemoCluster.pods(app).count do |pod|
+      pod.dig("spec", "nodeName") != MACHINE && pod.dig("status", "containerStatuses", 0, "ready")
+    end
+  end
+
   # Marks the moment on the dashboard.
   def note(text) = shopify("note?text=#{URI.encode_www_form_component(text)}")
 
@@ -127,18 +162,18 @@ class SurvivalTest
     end
   end
 
-  def compare(update, kills, repaired)
+  def compare(phases, repaired)
     stored = DemoCluster.sql("SELECT webhook_id FROM inbox").lines(chomp: true)
-    confirmed = update["ids"] | kills["ids"]
+    confirmed = phases.values.flat_map { |phase| phase["ids"] }.uniq
     lost = confirmed - stored
     check("every webhook confirmed to Shopify is in the ledger", lost.empty?, "#{count(confirmed.size - lost.size)} of #{count(confirmed.size)}")
-    failed_tries = retried(update)
-    check("no webhook failed during the rolling update", failed_tries.zero?, "#{count(update["confirmed"])} sent, #{failed_tries} tried again")
+    update = phases.fetch("rolling_update")
+    check("no webhook failed during the rolling update", retried(update).zero?, "#{count(update["confirmed"])} sent, #{retried(update)} tried again")
     parked = DemoCluster.sql("SELECT COUNT(*) FROM inbox WHERE parked_at IS NOT NULL").to_i
     check("nothing was given up on", parked.zero?, "#{parked} parked")
     ledger.each do |shop, recorded|
-      phases = [update, kills].map { |phase| phase.dig("expected_cents", shop) || Hash.new(0) }
-      expected = recorded.keys.to_h { |key| [key, phases.sum { |totals| totals[key] }] }
+      parts = phases.values.map { |phase| phase.dig("expected_cents", shop) || Hash.new(0) }
+      expected = recorded.keys.to_h { |key| [key, parts.sum { |totals| totals[key] }] }
       check("#{shop} matches Shopify exactly", recorded == expected,
             "#{count(recorded["payments"])} payments, net #{money(recorded["net"])}#{" but Shopify has #{expected}" if recorded != expected}")
     end
@@ -147,19 +182,19 @@ class SurvivalTest
 
   def check(name, passed, detail) = @checks << { name: name, passed: passed, detail: detail }
 
-  def report(update, kills, caught_up, repaired)
+  def report(phases, caught_up, repaired)
     slowest = DemoCluster.sql("SELECT MAX(processed_at - received_at) FROM inbox WHERE processed = 1").to_i
     puts
     @checks.each { |result| puts "#{result[:passed] ? "PASS" : "FAIL"}  #{result[:name]}: #{result[:detail]}" }
-    { passed: @checks.all? { |result| result[:passed] }, checks: @checks, seed: @seed, orders_per_second: @rate,
-      killed: @killed, orders: update["orders"] + kills["orders"],
-      webhooks_confirmed: update["confirmed"] + kills["confirmed"],
-      webhooks_shopify_lost: kills["lost_on_purpose"].to_i, webhooks_repeated: update["repeated_on_purpose"].to_i + kills["repeated_on_purpose"].to_i,
-      payments_repaired: repaired,
-      rolling_update: { webhooks: update["confirmed"], tried_again: retried(update), longest_gap_seconds: update["longest_gap_seconds"] },
-      kills: { webhooks: kills["confirmed"], tried_again: retried(kills), answers: kills["attempts"],
-               longest_gap_seconds: kills["longest_gap_seconds"], slowest_confirmation_seconds: kills["slowest_confirmation_seconds"],
-               caught_up_after_seconds: caught_up.round(1), slowest_to_process_seconds: slowest } }
+    total = ->(key) { phases.values.sum { |phase| phase[key].to_i } }
+    { passed: @checks.all? { |result| result[:passed] }, checks: @checks, seed: @seed, orders_per_second: @rate, killed: @killed,
+      orders: total["orders"], webhooks_confirmed: total["confirmed"], webhooks_shopify_lost: total["lost_on_purpose"],
+      webhooks_repeated: total["repeated_on_purpose"], payments_repaired: repaired,
+      caught_up_after_seconds: caught_up.round(1), slowest_to_process_seconds: slowest,
+      phases: phases.transform_values do |phase|
+        { webhooks: phase["confirmed"], tried_again: retried(phase), answers: phase["attempts"],
+          longest_gap_seconds: phase["longest_gap_seconds"], slowest_confirmation_seconds: phase["slowest_confirmation_seconds"] }
+      end }
   end
 
   def retried(phase) = phase["attempts"].sum { |answer, times| answer == "200" ? 0 : times }

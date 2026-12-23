@@ -795,7 +795,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(shopify_ledger_deliveries{state=\"processed\"}[10s]))",
+          "expr": "clamp_min(sum(deriv(shopify_ledger_deliveries{state=\"processed\"}[10s])), 0)",
           "legendFormat": "processed",
           "range": true
         }
