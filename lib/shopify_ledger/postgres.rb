@@ -325,14 +325,27 @@ module ShopifyLedger
 
       def write(batch)
         @db.reset if @db.broken?
+        begin
+          store(batch)
+        rescue PG::Error
+          raise unless @db.broken?
+
+          # A connection that died since the last webhook, as when the server was
+          # replaced, only shows it when it is used. Storing again is harmless.
+          @db.reset
+          store(batch)
+        end
+      rescue PG::DataException, PG::IntegrityConstraintViolation, ArgumentError
+        # One row PostgreSQL cannot store rejects the statement for all of them.
+        batch.each { |entry| write_alone(entry) }
+      end
+
+      def store(batch)
         inserted = Postgres.receive_group(@db, batch.map(&:row))
         batch.each do |entry|
           entry.inserted = !inserted.delete(entry.row.first(2)).nil?
           compare(entry) unless entry.inserted
         end
-      rescue PG::DataException, PG::IntegrityConstraintViolation, ArgumentError
-        # One row PostgreSQL cannot store rejects the statement for all of them.
-        batch.each { |entry| write_alone(entry) }
       end
 
       def compare(entry)

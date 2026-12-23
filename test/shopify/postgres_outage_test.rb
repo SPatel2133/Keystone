@@ -108,7 +108,7 @@ class ShopifyPostgresOutageTest < Minitest::Test
       run.with_endpoint do
         assert_equal 200, run.deliver("before")
         @gateway.shut
-        # The first finds its connection gone, and the next cannot make another.
+        # The first finds its connection gone, and none can make another.
         assert_equal [503, 503, 503], Array.new(3) { |index| run.deliver("during-#{index}") }
         @gateway.open
         assert_equal 200, run.deliver("after")
